@@ -270,7 +270,7 @@ class StorageMixin:
         return error_response("清理失败，请检查数据库连接", status_code=500)
 
     async def api_sanitize_messages(self):
-        """扫描并清理历史聊天记录中的富文本补充块。
+        """扫描并清理历史聊天记录中可重建的图片摘要。
 
         请求 JSON 支持可选字段：
 
@@ -279,8 +279,11 @@ class StorageMixin:
         - ``group_id``：仅处理指定群，省略表示所有群；
         - ``dry_run``：true 时只统计不修改，默认 false。
 
-        清理后为空的记录会被删除；其余记录按与实时写入相同的规则改写
-        ``content``，保留图片记录与语音转写等独立辅助块。
+        Only ``[图片]`` summaries whose URL is confirmed in ``image_records``
+        are removed.  Cards, forwards, videos, files, voice transcripts and
+        other non-image content are preserved.  When a row becomes empty it is
+        deleted; otherwise its ``content`` is updated with a compare-and-set
+        condition.
         """
         payload = await request.json(default={})
         try:
@@ -306,7 +309,21 @@ class StorageMixin:
             dry_run=dry_run,
         )
         if not result.get("success"):
-            return error_response("扫描改写失败，请检查数据库连接", status_code=500)
+            partial = {
+                "scanned": result.get("scanned", 0),
+                "matched": result.get("matched", 0),
+                "updated": result.get("updated", 0),
+                "deleted": result.get("deleted", 0),
+                "empty": result.get("empty", 0),
+            }
+            return error_response(
+                "扫描改写未完成（已扫描 "
+                f"{partial['scanned']} 条、匹配 {partial['matched']} 条、"
+                f"改写 {partial['updated']} 条、删除 {partial['deleted']} 条），"
+                "请检查数据库连接后重试",
+                status_code=500,
+                data=partial,
+            )
 
         logger.warning(
             f"[HistorySave] Web 后台{'预检' if dry_run else '执行'}历史消息补充块清理: "

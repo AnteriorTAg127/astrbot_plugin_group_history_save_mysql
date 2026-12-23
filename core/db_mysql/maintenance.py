@@ -6,7 +6,10 @@ _reset_auto_increment 逐字迁移。
 
 from astrbot.api import logger
 
-from ..message_cleanup import strip_supplement_blocks
+from ..message_cleanup import (
+    extract_supplement_image_urls,
+    strip_supplement_blocks,
+)
 
 # DDL 超时常量（DDL_TIMEOUT_SECONDS）定义于 base.py
 from .base import DDL_TIMEOUT_SECONDS
@@ -15,6 +18,35 @@ from .base import DDL_TIMEOUT_SECONDS
 class MaintenanceMixin:
     """数据维护 Mixin：清空全部数据（TRUNCATE 优先，DELETE 回退）。"""
 
+    async def _existing_image_urls(
+        self,
+        cur,
+        group_id: str,
+        image_urls: list[str],
+    ) -> set[str]:
+        """Return candidate URLs that already exist in ``image_records``.
+
+        Matching is scoped to the group and URL only.  Quoted images belong
+        to another sender/message, and backfilled images are inserted with
+        their storage time rather than the original message timestamp.
+        """
+        items = list(dict.fromkeys(url for url in image_urls if url))
+        existing: set[str] = set()
+        chunk_size = 500
+        for i in range(0, len(items), chunk_size):
+            chunk = items[i : i + chunk_size]
+            placeholders = ", ".join(["%s"] * len(chunk))
+            await self._execute(
+                cur,
+                f"""SELECT DISTINCT image_url FROM image_records
+                    WHERE group_id = %s AND image_url IN ({placeholders})""",
+                [group_id, *chunk],
+                timeout=DDL_TIMEOUT_SECONDS,
+            )
+            rows = await cur.fetchall()
+            existing.update(row[0] for row in rows if row and row[0])
+        return existing
+
     async def sanitize_supplement_blocks(
         self,
         time_start: str | None = None,
@@ -22,11 +54,13 @@ class MaintenanceMixin:
         group_id: str | None = None,
         dry_run: bool = False,
     ) -> dict:
-        """扫描并清理历史消息中的富文本补充块。
+        """扫描并清理历史消息中的重复图片摘要。
 
-        逐批读取 ``chat_history`` 中可能包含补充块标记的行，用与实时写入
-        相同的 :func:`strip_supplement_blocks` 计算新内容。清理后仍有文本
-        则更新该行，清理后为空则删除该行（避免留下空消息）。
+        按主键顺序分块读取 ``chat_history``，在 Python 侧筛选补充块，避免
+        ``content LIKE`` 全表/大范围扫描。只有确认图片链接已存在于同群
+        ``image_records`` 时才移除对应 ``[图片]`` 摘要；卡片、合并转发、
+        视频、文件等无独立存储的富内容保持原样。清理后仍有文本则更新该行，
+        清理后为空则删除该行（避免留下空消息）。
 
         Args:
             time_start: 起始时间（``YYYY-MM-DD HH:MM:SS``），None 不限制。
@@ -35,11 +69,11 @@ class MaintenanceMixin:
             dry_run: 为 True 时只统计不改库，便于预检。
 
         Returns:
-            dict: 包含 ``success``、``scanned``（命中标记的候选行数）、
-            ``matched``（实际需要改动/删除的行数）、``updated``（成功改写）、
+            dict: 包含 ``success``、``scanned``（读取的总行数）、
+            ``matched``（确认可移除图片摘要的行数）、``updated``（成功改写）、
             ``deleted``（清理后为空并成功删除）、``empty``（matched 中清理后
-            为空的行数）的统计结果。异常时 ``success`` 为 False，已完成的
-            改动不会被回滚（逐行自动提交），计数保留以便审计。
+            为空的行数）。异常时 ``success`` 为 False，已完成的改动不会回滚
+            （逐行自动提交），计数保留以便审计。
         """
         result = {
             "success": False,
@@ -49,10 +83,8 @@ class MaintenanceMixin:
             "deleted": 0,
             "empty": 0,
         }
-        conditions = [
-            "(content LIKE %s OR content LIKE %s)",
-        ]
-        params: list = ["%[消息自带内容补充]%", "%[引用消息自带内容补充]%"]
+        conditions: list[str] = []
+        params: list = []
         if group_id:
             conditions.append("group_id = %s")
             params.append(group_id)
@@ -62,6 +94,7 @@ class MaintenanceMixin:
         if time_end:
             conditions.append("timestamp <= %s")
             params.append(time_end)
+        conditions.append("id > %s")
         where = " AND ".join(conditions)
         batch_size = 500
 
@@ -72,11 +105,13 @@ class MaintenanceMixin:
                     while True:
                         await self._execute(
                             cur,
-                            f"""SELECT id, content FROM chat_history
-                                WHERE {where} AND id > %s
+                            f"""SELECT id, content, group_id, sender_id, timestamp
+                                FROM chat_history FORCE INDEX (PRIMARY)
+                                WHERE {where}
                                 ORDER BY id ASC
                                 LIMIT %s""",
                             params + [last_id, batch_size],
+                            timeout=DDL_TIMEOUT_SECONDS,
                         )
                         rows = await cur.fetchall()
                         if not rows:
@@ -84,10 +119,34 @@ class MaintenanceMixin:
                         last_id = int(rows[-1][0])
                         result["scanned"] += len(rows)
 
-                        for row_id, content in rows:
+                        candidates: list[tuple[int, str, str, list[str]]] = []
+                        candidates_by_group: dict[str, set[str]] = {}
+                        for row_id, content, row_group, _sender_id, _timestamp in rows:
                             if not isinstance(content, str):
                                 continue
-                            cleaned = strip_supplement_blocks(content)
+                            candidate_urls = extract_supplement_image_urls(content)
+                            if not candidate_urls:
+                                continue
+                            candidates.append(
+                                (row_id, content, row_group, candidate_urls)
+                            )
+                            candidates_by_group.setdefault(row_group, set()).update(
+                                candidate_urls
+                            )
+
+                        known_by_group: dict[str, set[str]] = {}
+                        for row_group, urls in candidates_by_group.items():
+                            known_by_group[row_group] = await self._existing_image_urls(
+                                cur, row_group, list(urls)
+                            )
+
+                        for row_id, content, row_group, candidate_urls in candidates:
+                            known_urls = known_by_group.get(
+                                row_group, set()
+                            ).intersection(candidate_urls)
+                            if not known_urls:
+                                continue
+                            cleaned = strip_supplement_blocks(content, known_urls)
                             if cleaned == content:
                                 continue
                             result["matched"] += 1
@@ -103,6 +162,7 @@ class MaintenanceMixin:
                                        SET content = %s
                                        WHERE id = %s AND content = %s""",
                                     (cleaned, row_id, content),
+                                    timeout=DDL_TIMEOUT_SECONDS,
                                 )
                                 if cur.rowcount > 0:
                                     result["updated"] += 1
@@ -112,6 +172,7 @@ class MaintenanceMixin:
                                     """DELETE FROM chat_history
                                        WHERE id = %s AND content = %s""",
                                     (row_id, content),
+                                    timeout=DDL_TIMEOUT_SECONDS,
                                 )
                                 if cur.rowcount > 0:
                                     result["deleted"] += 1
@@ -122,8 +183,9 @@ class MaintenanceMixin:
         except Exception as e:
             logger.error(f"[HistorySave] 扫描改写历史消息失败: {e}")
 
+        outcome = "完成" if result["success"] else "部分完成/失败"
         logger.info(
-            f"[HistorySave] 补充块清理完成"
+            f"[HistorySave] 图片摘要清理{outcome}"
             f"{'（预检）' if dry_run else ''}: "
             f"扫描 {result['scanned']} 条, 匹配 {result['matched']} 条, "
             f"改写 {result['updated']} 条, 删除 {result['deleted']} 条"

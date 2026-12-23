@@ -526,38 +526,97 @@ function bindStorageEvents() {
     });
 
     const sanitizeBtn = document.getElementById("sanitizeBtn");
-    if (sanitizeBtn) {
+    const sanitizePreviewBtn = document.getElementById("sanitizePreviewBtn");
+    const sanitizeTimeStart = document.getElementById("sanitizeTimeStart");
+    const sanitizeTimeEnd = document.getElementById("sanitizeTimeEnd");
+    const sanitizeResultEl = document.getElementById("sanitizeResult");
+    const toSqlTime = (value, isEnd) => {
+        if (!value) return "";
+        const normalized = value.replace("T", " ");
+        if (normalized.length === 16) return normalized + (isEnd ? ":59" : ":00");
+        return normalized;
+    };
+    const getSanitizeRange = () => {
+        const start = toSqlTime(sanitizeTimeStart?.value || "", false);
+        const end = toSqlTime(sanitizeTimeEnd?.value || "", true);
+        if (start && end && start > end) {
+            showToast("开始时间不能晚于结束时间", "error");
+            return null;
+        }
+        return { start, end, key: `${start}|${end}` };
+    };
+    let sanitizePreview = null;
+    const invalidateSanitizePreview = () => {
+        sanitizePreview = null;
+        if (sanitizeBtn) sanitizeBtn.disabled = true;
+        if (sanitizeResultEl) sanitizeResultEl.textContent = "";
+    };
+    sanitizeTimeStart?.addEventListener("input", invalidateSanitizePreview);
+    sanitizeTimeEnd?.addEventListener("input", invalidateSanitizePreview);
+
+    if (sanitizePreviewBtn && sanitizeBtn) {
+        sanitizePreviewBtn.addEventListener("click", async () => {
+            const range = getSanitizeRange();
+            if (!range) return;
+            invalidateSanitizePreview();
+            sanitizePreviewBtn.disabled = true;
+            if (sanitizeResultEl) sanitizeResultEl.textContent = "预检中...";
+            try {
+                const payload = { dry_run: true };
+                if (range.start) payload.time_start = range.start;
+                if (range.end) payload.time_end = range.end;
+                const data = await bridge.apiPost("messages/sanitize", payload);
+                const currentRange = getSanitizeRange();
+                if (!currentRange || currentRange.key !== range.key) {
+                    if (sanitizeResultEl) sanitizeResultEl.textContent = "";
+                    showToast("时间范围已变化，请重新预览", "error");
+                    return;
+                }
+                const msg = `预检：扫描 ${data.scanned} 条，可改写 ${data.updated} 条，可删除 ${data.deleted} 条`;
+                if (sanitizeResultEl) sanitizeResultEl.textContent = msg;
+                sanitizePreview = { key: range.key, data };
+                sanitizeBtn.disabled = data.updated + data.deleted === 0;
+                showToast(
+                    data.updated + data.deleted > 0 ? msg : "预检完成：没有需要清理的消息",
+                    "success"
+                );
+            } catch (e) {
+                invalidateSanitizePreview();
+                showToast("预检失败: " + e.message, "error");
+            } finally {
+                sanitizePreviewBtn.disabled = false;
+            }
+        });
+
         sanitizeBtn.addEventListener("click", async () => {
-            const toSqlTime = (value, isEnd) => {
-                if (!value) return "";
-                const normalized = value.replace("T", " ");
-                if (normalized.length === 16) return normalized + (isEnd ? ":59" : ":00");
-                return normalized;
-            };
-            const start = toSqlTime(document.getElementById("sanitizeTimeStart").value, false);
-            const end = toSqlTime(document.getElementById("sanitizeTimeEnd").value, true);
-            if (start && end && start > end) {
-                showToast("开始时间不能晚于结束时间", "error");
+            const range = getSanitizeRange();
+            if (!range) return;
+            if (!sanitizePreview || sanitizePreview.key !== range.key) {
+                showToast("请先点击“预览影响范围”确认本次清理范围", "error");
+                invalidateSanitizePreview();
                 return;
             }
-            const rangeText = start || end
-                ? `（${start || "最早"} 至 ${end || "最新"}）`
+            const preview = sanitizePreview.data;
+            const rangeText = range.start || range.end
+                ? `（${range.start || "最早"} 至 ${range.end || "最新"}）`
                 : "（全部时间）";
             const ok = await confirmDialog(
-                `确定要扫描并改写${rangeText}的历史消息补充块吗？此操作会修改历史记录，清理后不可恢复。`
+                `预检显示${rangeText}可改写 ${preview.updated} 条、可删除 ${preview.deleted} 条。`
+                + "确定执行图片摘要清理吗？此操作不可恢复。"
             );
             if (!ok) return;
 
-            const resultEl = document.getElementById("sanitizeResult");
             sanitizeBtn.disabled = true;
-            if (resultEl) resultEl.textContent = "扫描中...";
+            sanitizePreviewBtn.disabled = true;
+            if (sanitizeResultEl) sanitizeResultEl.textContent = "清理中...";
             try {
                 const payload = {};
-                if (start) payload.time_start = start;
-                if (end) payload.time_end = end;
+                if (range.start) payload.time_start = range.start;
+                if (range.end) payload.time_end = range.end;
                 const data = await bridge.apiPost("messages/sanitize", payload);
                 const msg = `扫描 ${data.scanned} 条，改写 ${data.updated} 条，删除 ${data.deleted} 条`;
-                if (resultEl) resultEl.textContent = msg;
+                invalidateSanitizePreview();
+                if (sanitizeResultEl) sanitizeResultEl.textContent = msg;
                 showToast(
                     data.updated + data.deleted > 0 ? msg : "没有需要清理的消息",
                     "success"
@@ -565,10 +624,10 @@ function bindStorageEvents() {
                 await loadStatus();
                 await loadDailyStats();
             } catch (e) {
-                if (resultEl) resultEl.textContent = "";
-                showToast("扫描改写失败: " + e.message, "error");
+                invalidateSanitizePreview();
+                showToast("清理失败: " + e.message, "error");
             } finally {
-                sanitizeBtn.disabled = false;
+                sanitizePreviewBtn.disabled = false;
             }
         });
     }

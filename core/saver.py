@@ -22,7 +22,7 @@ import astrbot.api.message_components as Comp
 from astrbot.api import logger
 from astrbot.api.event import AstrMessageEvent
 
-from .message_cleanup import strip_supplement_blocks
+from .message_cleanup import clean_live_plain_text
 from .parsing import extract_at_targets, extract_image_urls, extract_reply_id
 
 
@@ -122,22 +122,24 @@ class MessageSaver:
             text_parts = []
             image_count = 0
 
+            # 提取图片原始链接（优先 OneBot 原始事件中的图片消息段）。
+            # 需要先提取，后续只移除确认会单独入库的图片摘要。
+            image_urls = extract_image_urls(event.message_obj, message_chain)
+
             for component in message_chain:
                 if isinstance(component, Comp.Plain):
                     text = component.text.strip()
+                    if not text:
+                        continue
+                    # angel_eye appends each supplement as an independent
+                    # Plain component.  Only clean such components, never
+                    # scan across the user's own Plain text.
+                    text = clean_live_plain_text(text, set(image_urls))
                     if text:
                         text_parts.append(text)
                 elif isinstance(component, Comp.Image):
                     image_count += 1
 
-            # Drop rich-content blocks injected by external plugins (e.g.
-            # angel_eye).  They duplicate images / cards that are already
-            # stored separately and are not human text.
-            cleaned_text = strip_supplement_blocks("\n".join(text_parts))
-            text_parts = [cleaned_text] if cleaned_text else []
-
-            # 提取图片原始链接（优先 OneBot 原始事件中的图片消息段）
-            image_urls = extract_image_urls(event.message_obj, message_chain)
             if image_count > 0 and not image_urls:
                 logger.warning("[HistorySave] 图片消息未能提取到原始链接,已跳过入库")
 
