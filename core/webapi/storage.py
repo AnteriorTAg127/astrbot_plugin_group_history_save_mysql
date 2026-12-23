@@ -270,7 +270,7 @@ class StorageMixin:
         return error_response("清理失败，请检查数据库连接", status_code=500)
 
     async def api_sanitize_messages(self):
-        """扫描并清理历史聊天记录中可重建的图片摘要。
+        """扫描并清理历史聊天记录中可重建的图片摘要和机器生成块。
 
         请求 JSON 支持可选字段：
 
@@ -280,10 +280,12 @@ class StorageMixin:
         - ``dry_run``：true 时只统计不修改，默认 false。
 
         Only ``[图片]`` summaries whose URL is confirmed in ``image_records``
-        are removed.  Cards, forwards, videos, files, voice transcripts and
-        other non-image content are preserved.  When a row becomes empty it is
-        deleted; otherwise its ``content`` is updated with a compare-and-set
-        condition.
+        are removed.  Generated ``[引用目标]`` blocks containing only reply ID
+        lines and supplement placeholders such as ``[poke: 未提供可读内容]``
+        are also removed.  Cards, forwards, videos, files, voice transcripts,
+        quoted bodies and other non-image content are preserved.  When a row
+        becomes empty it is deleted; otherwise its ``content`` is updated with
+        a compare-and-set condition.
         """
         payload = await request.json(default={})
         try:

@@ -123,7 +123,7 @@ class MessageSaver:
             image_count = 0
 
             # 提取图片原始链接（优先 OneBot 原始事件中的图片消息段）。
-            # 需要先提取，后续只移除确认会单独入库的图片摘要。
+            # 需要先提取，后续只移除确认会单独入库的图片摘要和其他可重建块。
             image_urls = extract_image_urls(event.message_obj, message_chain)
 
             for component in message_chain:

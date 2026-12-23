@@ -300,7 +300,7 @@ class StripTests(unittest.TestCase):
             clean_live_plain_text(card, {"https://example.com/a.png"}), card
         )
 
-    def test_strips_direct_image_block_and_keeps_preserved_suffix(self):
+    def test_strips_direct_image_and_reply_target_blocks(self):
         raw = (
             "hello\n"
             "[消息自带内容补充]\n"
@@ -312,7 +312,7 @@ class StripTests(unittest.TestCase):
         )
         self.assertEqual(
             strip_supplement_blocks(raw, {"https://example.com/a.png"}),
-            "hello\n[引用目标]\n[回复消息ID:123]",
+            "hello",
         )
 
     def test_strips_quote_image_block(self):
@@ -330,6 +330,56 @@ class StripTests(unittest.TestCase):
             strip_supplement_blocks(text, {"https://example.com/a.png"}), text
         )
         self.assertEqual(strip_supplement_blocks("普通文本\n"), "普通文本\n")
+
+    def test_removes_poke_placeholder_blocks_without_image_lookup(self):
+        for placeholder in (
+            "[poke: 未提供可读内容]",
+            "[poke：未提供可读内容]",
+            "[dice: 未提供可读内容]",
+        ):
+            raw = f"hello\n[消息自带内容补充]\n{placeholder}"
+            self.assertEqual(strip_supplement_blocks(raw), "hello")
+            only = f"[消息自带内容补充]\n{placeholder}"
+            self.assertEqual(strip_supplement_blocks(only), "")
+
+    def test_removes_reply_target_block_with_multiple_ids(self):
+        raw = "hello\n[引用目标]\n[回复消息ID:1]\n[回复消息ID:-2]\nworld"
+        self.assertEqual(strip_supplement_blocks(raw), "hello\nworld")
+        only = "[引用目标]\n[回复消息ID:1]\n[回复消息ID:2]"
+        self.assertEqual(strip_supplement_blocks(only), "")
+        self.assertEqual(
+            strip_supplement_blocks("hello\n[引用目标]\n用户文本"),
+            "hello\n[引用目标]\n用户文本",
+        )
+        self.assertEqual(
+            strip_supplement_blocks("hello\n[引用目标]"),
+            "hello\n[引用目标]",
+        )
+
+    def test_mixed_supplement_keeps_non_placeholder_content(self):
+        raw = (
+            "hello\n"
+            "[消息自带内容补充]\n"
+            "[poke: 未提供可读内容]\n"
+            "[JSON卡片：以下为消息自带内容]\n"
+            "标题：keep"
+        )
+        self.assertEqual(
+            strip_supplement_blocks(raw),
+            "hello\n[消息自带内容补充]\n[JSON卡片：以下为消息自带内容]\n标题：keep",
+        )
+
+    def test_live_cleanup_drops_poke_and_reply_target_components(self):
+        self.assertEqual(
+            clean_live_plain_text("[消息自带内容补充]\n[poke: 未提供可读内容]"),
+            "",
+        )
+        self.assertEqual(
+            clean_live_plain_text("[引用目标]\n[回复消息ID:123]"),
+            "",
+        )
+        user_text = "[引用目标]\n用户自己写的"
+        self.assertEqual(clean_live_plain_text(user_text), user_text)
 
     def test_removes_whole_message_without_leaving_blank_lines(self):
         raw = "[消息自带内容补充]\n[图片]\n资源链接：https://example.com/a.png"
@@ -422,7 +472,7 @@ class StripTests(unittest.TestCase):
         )
         self.assertEqual(
             strip_supplement_blocks(raw, {"https://example.com/a.png"}),
-            "hello\n[引用目标]\n[回复消息ID:123]",
+            "hello",
         )
 
     def test_matches_credential_redacted_and_html_escaped_urls(self):
@@ -596,7 +646,7 @@ class RewriteTests(unittest.IsolatedAsyncioTestCase):
                 "predicted_deleted": 1,
             },
         )
-        self.assertEqual(rows[0]["content"], "hello\n[引用目标]\n[回复消息ID:123]")
+        self.assertEqual(rows[0]["content"], "hello")
         self.assertEqual([row["id"] for row in rows], [1, 3, 4, 5, 6, 7])
         self.assertEqual(
             rows[2]["content"],
@@ -644,7 +694,7 @@ class RewriteTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["empty"], 1)
         self.assertEqual(result["predicted_updated"], 1)
         self.assertEqual(result["predicted_deleted"], 1)
-        self.assertEqual(rows[0]["content"], "hello\n[引用目标]\n[回复消息ID:123]")
+        self.assertEqual(rows[0]["content"], "hello")
         self.assertEqual(
             rows[1]["content"],
             "[引用消息自带内容补充]\n[图片]\n资源链接：https://example.com/b.png",
@@ -683,6 +733,66 @@ class RewriteTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["updated"], 1)
         self.assertEqual(result["predicted_updated"], 1)
         self.assertEqual(rows[0]["content"], "hello")
+
+    async def test_historical_cleanup_removes_poke_and_reply_target_without_images(
+        self,
+    ):
+        rows = [
+            {
+                "id": 1,
+                "content": "[消息自带内容补充]\n[poke: 未提供可读内容]",
+                "group_id": "100",
+                "sender_id": "s1",
+                "timestamp": "2026-01-01 10:00:00",
+            },
+            {
+                "id": 2,
+                "content": "hello\n[引用目标]\n[回复消息ID:123]",
+                "group_id": "100",
+                "sender_id": "s1",
+                "timestamp": "2026-01-01 10:01:00",
+            },
+            {
+                "id": 3,
+                "content": "hello\n[引用目标]\n用户文本",
+                "group_id": "100",
+                "sender_id": "s1",
+                "timestamp": "2026-01-01 10:02:00",
+            },
+            {
+                "id": 4,
+                "content": (
+                    "hello\n"
+                    "[消息自带内容补充]\n"
+                    "[poke: 未提供可读内容]\n"
+                    "[JSON卡片：以下为消息自带内容]\n"
+                    "标题：keep"
+                ),
+                "group_id": "100",
+                "sender_id": "s1",
+                "timestamp": "2026-01-01 10:03:00",
+            },
+        ]
+        manager = FakeManager(rows, [])
+        result = await manager.sanitize_supplement_blocks(
+            time_start="2026-01-01 00:00:00",
+            time_end="2026-01-01 23:59:59",
+            group_id="100",
+        )
+        self.assertTrue(result["success"])
+        self.assertEqual(result["scanned"], 4)
+        self.assertEqual(result["matched"], 3)
+        self.assertEqual(result["updated"], 2)
+        self.assertEqual(result["deleted"], 1)
+        self.assertEqual(result["empty"], 1)
+        self.assertEqual([row["id"] for row in rows], [2, 3, 4])
+        self.assertEqual(rows[0]["content"], "hello")
+        self.assertEqual(rows[1]["content"], "hello\n[引用目标]\n用户文本")
+        self.assertEqual(
+            rows[2]["content"],
+            "hello\n[消息自带内容补充]\n[JSON卡片：以下为消息自带内容]\n标题：keep",
+        )
+        self.assertFalse(any("image_records" in sql for sql, _, _ in manager.calls))
 
 
 class FakePersistMysql:
@@ -755,6 +865,39 @@ class PersistCleanupTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(ok)
         self.assertEqual(mysql.chat_content, "hello")
         self.assertEqual(mysql.images, [])
+
+    async def test_live_saver_drops_poke_and_reply_target_blocks(self):
+        mysql = FakePersistMysql(image_ok=True)
+        saver = SAVER.MessageSaver(mysql, None)
+        ok = await saver._persist_message(
+            "100",
+            "s1",
+            "name",
+            [
+                "hello",
+                "[消息自带内容补充]\n[poke: 未提供可读内容]",
+                "[引用目标]\n[回复消息ID:123]",
+            ],
+            [],
+            "m1",
+            rebuffer_on_fail=False,
+        )
+        self.assertTrue(ok)
+        self.assertEqual(mysql.chat_content, "hello")
+
+        poke_only = FakePersistMysql(image_ok=True)
+        saver = SAVER.MessageSaver(poke_only, None)
+        ok = await saver._persist_message(
+            "100",
+            "s1",
+            "name",
+            ["[消息自带内容补充]\n[poke: 未提供可读内容]"],
+            [],
+            "m2",
+            rebuffer_on_fail=False,
+        )
+        self.assertTrue(ok)
+        self.assertIsNone(poke_only.chat_content)
 
 
 class SanitizeApiTests(unittest.IsolatedAsyncioTestCase):
