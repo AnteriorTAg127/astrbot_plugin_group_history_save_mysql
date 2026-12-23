@@ -9,7 +9,9 @@ message event:
     资源链接：https://...
 
 Only the ``[图片]`` summary can be rebuilt from this plugin's
-``image_records`` table.  Machine-generated reply-target blocks and
+``image_records`` table.  Reply-target ID lines are removed only when they
+match the ``reply_id`` already saved on the chat row; otherwise the block is
+the only surviving copy of the reply relation and is preserved.  Known
 unreadable placeholders (for example ``[poke: 未提供可读内容]``) are removed
 as well.  Other rich summaries (JSON/XML cards, forwards, video, files,
 markdown, ...) have no separate storage here, so they must stay in
@@ -47,9 +49,41 @@ _GENERATED_BLOCK_MARKERS = SUPPLEMENT_BLOCK_MARKERS + (REPLY_TARGET_BLOCK_MARKER
 
 _REPLY_ID_LINE_RE = re.compile(r"^\[回复消息ID:-?\d+\]$")
 # angel_eye renders otherwise unreadable components such as poke events as
-# a single bracketed placeholder line.  Only that exact generated form is
-# removed; arbitrary bracketed text remains untouched.
-_GENERIC_PLACEHOLDER_RE = re.compile(r"^\[[^\[\]\n]{1,80}\s*[:：]\s*未提供可读内容\]$")
+# a single bracketed placeholder line.  Restrict the kind to known component
+# names so ordinary user text shaped like ``[foo：未提供可读内容]`` survives.
+_UNREADABLE_PLACEHOLDER_KINDS = frozenset(
+    {
+        "action_row",
+        "ark",
+        "bface",
+        "bigface",
+        "button",
+        "button_interaction",
+        "c2c",
+        "contact",
+        "dice",
+        "gift",
+        "honor",
+        "interactive_view",
+        "location",
+        "mface",
+        "music",
+        "poke",
+        "redbag",
+        "rps",
+        "shake",
+        "share",
+        "ui_interaction",
+        "unknown",
+        "view_context",
+        "未知消息类型",
+    }
+)
+_GENERIC_PLACEHOLDER_RE = re.compile(
+    r"^\[(?:"
+    + "|".join(sorted(_UNREADABLE_PLACEHOLDER_KINDS))
+    + r")\s*[:：]\s*未提供可读内容\]$"
+)
 
 # Metadata lines emitted by angel_eye's image summary renderer.  They are
 # used to find the end of one ``[图片]`` segment without touching following
@@ -261,7 +295,9 @@ def has_generated_blocks(text: str) -> bool:
 
 
 def clean_live_plain_text(
-    text: str, known_image_urls: set[str] | frozenset[str] | None = None
+    text: str,
+    known_image_urls: set[str] | frozenset[str] | None = None,
+    reply_id: str = "",
 ) -> str:
     """Clean one independent Plain component on the live message path.
 
@@ -272,6 +308,8 @@ def clean_live_plain_text(
     Args:
         text: Text of one ``Comp.Plain`` component.
         known_image_urls: Image URLs confirmed to exist in ``image_records``.
+        reply_id: Reply target already saved on this message, if any.  Only
+            reply-target ID lines matching this value are removed.
 
     Returns:
         The cleaned text for a generated component, otherwise ``text``.
@@ -280,11 +318,13 @@ def clean_live_plain_text(
         return text if isinstance(text, str) else ""
     if not text.startswith(_GENERATED_BLOCK_MARKERS):
         return text
-    return strip_supplement_blocks(text, known_image_urls)
+    return strip_supplement_blocks(text, known_image_urls, reply_id)
 
 
 def strip_supplement_blocks(
-    text: str, known_image_urls: set[str] | frozenset[str] | None = None
+    text: str,
+    known_image_urls: set[str] | frozenset[str] | None = None,
+    reply_id: str = "",
 ) -> str:
     """Remove generated image summaries and duplicate helper blocks.
 
@@ -294,14 +334,18 @@ def strip_supplement_blocks(
     is not known to be stored, are kept as a lossless fallback.  The following
     machine-generated blocks are removed without an image lookup:
 
-    - a ``[引用目标]`` block whose body is only ``[回复消息ID:...]`` lines;
-    - a supplement segment that is only an ``[kind: 未提供可读内容]``
-      placeholder (for example ``[poke: 未提供可读内容]``).
+    - a ``[引用目标]`` ID line matching the saved ``reply_id``; unmatched
+      IDs stay inside the block, and the block is kept intact when
+      ``reply_id`` is empty or matches none of its IDs;
+    - a supplement segment that is only a known generated
+      ``[kind: 未提供可读内容]`` placeholder (for example
+      ``[poke: 未提供可读内容]``).
 
     Args:
         text: Raw message content assembled from ``Comp.Plain`` parts or from
             a stored ``chat_history.content`` value.
         known_image_urls: URLs confirmed to exist in ``image_records``.
+        reply_id: Reply target already saved on this message, if any.
 
     Returns:
         The cleaned text, or the original value when nothing was removed.
@@ -315,6 +359,7 @@ def strip_supplement_blocks(
     known = {
         key for url in (known_image_urls or ()) if (key := image_url_match_key(url))
     }
+    saved_reply_id = str(reply_id or "").strip()
     lines = text.split("\n")
     output: list[str] = []
     removed = False
@@ -326,9 +371,21 @@ def strip_supplement_blocks(
             while end < len(lines) and _REPLY_ID_LINE_RE.match(lines[end].strip()):
                 end += 1
             if end > i + 1:
-                removed = True
-                i = end
-                continue
+                kept: list[str] = []
+                matched = False
+                for line in lines[i + 1 : end]:
+                    value = line.strip()[len("[回复消息ID:") : -1]
+                    if saved_reply_id and value == saved_reply_id:
+                        matched = True
+                    else:
+                        kept.append(line)
+                if matched:
+                    removed = True
+                    if kept:
+                        output.append(lines[i])
+                        output.extend(kept)
+                    i = end
+                    continue
             output.append(lines[i])
             i += 1
             continue

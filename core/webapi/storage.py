@@ -280,12 +280,14 @@ class StorageMixin:
         - ``dry_run``：true 时只统计不修改，默认 false。
 
         Only ``[图片]`` summaries whose URL is confirmed in ``image_records``
-        are removed.  Generated ``[引用目标]`` blocks containing only reply ID
-        lines and supplement placeholders such as ``[poke: 未提供可读内容]``
-        are also removed.  Cards, forwards, videos, files, voice transcripts,
-        quoted bodies and other non-image content are preserved.  When a row
-        becomes empty it is deleted; otherwise its ``content`` is updated with
-        a compare-and-set condition.
+        are removed.  Reply-target ID lines are removed only when they match
+        the row's saved ``reply_id``; known supplement placeholders such as
+        ``[poke: 未提供可读内容]`` are also removed.  Cards, forwards, videos,
+        files, voice transcripts, quoted bodies and other non-image content
+        are preserved.  When a row becomes empty it is deleted only if it has
+        no ``reply_id``; otherwise ``content`` is updated to an empty string
+        so the reply relation survives.  Updates use a compare-and-set
+        condition.
         """
         payload = await request.json(default={})
         try:
