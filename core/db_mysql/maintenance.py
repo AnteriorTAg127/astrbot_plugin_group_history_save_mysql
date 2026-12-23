@@ -8,6 +8,8 @@ from astrbot.api import logger
 
 from ..message_cleanup import (
     extract_supplement_image_urls,
+    image_url_base,
+    image_url_match_key,
     strip_supplement_blocks,
 )
 
@@ -26,25 +28,34 @@ class MaintenanceMixin:
     ) -> set[str]:
         """Return candidate URLs that already exist in ``image_records``.
 
-        Matching is scoped to the group and URL only.  Quoted images belong
+        Stored URLs keep credential query parameters that angel_eye removes
+        from rendered summaries, so SQL narrows by the URL's scheme/host/path
+        prefix and Python compares canonical URL keys.  Quoted images belong
         to another sender/message, and backfilled images are inserted with
         their storage time rather than the original message timestamp.
         """
         items = list(dict.fromkeys(url for url in image_urls if url))
+        candidate_keys = {key for url in items if (key := image_url_match_key(url))}
+        bases = sorted({base for url in items if (base := image_url_base(url))})
         existing: set[str] = set()
         chunk_size = 500
-        for i in range(0, len(items), chunk_size):
-            chunk = items[i : i + chunk_size]
+        for i in range(0, len(bases), chunk_size):
+            chunk = bases[i : i + chunk_size]
             placeholders = ", ".join(["%s"] * len(chunk))
             await self._execute(
                 cur,
                 f"""SELECT DISTINCT image_url FROM image_records
-                    WHERE group_id = %s AND image_url IN ({placeholders})""",
+                    WHERE group_id = %s
+                      AND SUBSTRING_INDEX(
+                          SUBSTRING_INDEX(image_url, '#', 1), '?', 1
+                      ) IN ({placeholders})""",
                 [group_id, *chunk],
                 timeout=DDL_TIMEOUT_SECONDS,
             )
             rows = await cur.fetchall()
-            existing.update(row[0] for row in rows if row and row[0])
+            for row in rows:
+                if row and row[0] and image_url_match_key(row[0]) in candidate_keys:
+                    existing.add(row[0])
         return existing
 
     async def sanitize_supplement_blocks(
@@ -72,7 +83,8 @@ class MaintenanceMixin:
             dict: 包含 ``success``、``scanned``（读取的总行数）、
             ``matched``（确认可移除图片摘要的行数）、``updated``（成功改写）、
             ``deleted``（清理后为空并成功删除）、``empty``（matched 中清理后
-            为空的行数）。异常时 ``success`` 为 False，已完成的改动不会回滚
+            为空的行数）、``predicted_updated`` / ``predicted_deleted``（预检
+            预测值）。异常时 ``success`` 为 False，已完成的改动不会回滚
             （逐行自动提交），计数保留以便审计。
         """
         result = {
@@ -82,6 +94,8 @@ class MaintenanceMixin:
             "updated": 0,
             "deleted": 0,
             "empty": 0,
+            "predicted_updated": 0,
+            "predicted_deleted": 0,
         }
         conditions: list[str] = []
         params: list = []
@@ -141,9 +155,7 @@ class MaintenanceMixin:
                             )
 
                         for row_id, content, row_group, candidate_urls in candidates:
-                            known_urls = known_by_group.get(
-                                row_group, set()
-                            ).intersection(candidate_urls)
+                            known_urls = known_by_group.get(row_group, set())
                             if not known_urls:
                                 continue
                             cleaned = strip_supplement_blocks(content, known_urls)
@@ -152,6 +164,9 @@ class MaintenanceMixin:
                             result["matched"] += 1
                             if not cleaned:
                                 result["empty"] += 1
+                                result["predicted_deleted"] += 1
+                            else:
+                                result["predicted_updated"] += 1
                             if dry_run:
                                 continue
 

@@ -15,6 +15,7 @@ if str(ROOT) not in sys.path:
 from core.message_cleanup import (  # noqa: E402
     clean_live_plain_text,
     extract_supplement_image_urls,
+    image_url_base,
     strip_supplement_blocks,
 )
 
@@ -52,6 +53,93 @@ def _load_maintenance_module():
 
 
 MAINTENANCE = _load_maintenance_module()
+
+
+def _load_saver_module():
+    """Load saver.py without requiring an installed AstrBot runtime."""
+    astrbot = types.ModuleType("astrbot")
+    api = types.ModuleType("astrbot.api")
+    logger = logging.getLogger("test_supplement_cleanup_saver")
+    logger.addHandler(logging.NullHandler())
+    api.logger = logger
+    components = types.ModuleType("astrbot.api.message_components")
+    components.Plain = type("Plain", (), {})
+    components.Image = type("Image", (), {})
+    api.message_components = components
+    events = types.ModuleType("astrbot.api.event")
+    events.AstrMessageEvent = type("AstrMessageEvent", (), {})
+    astrbot.api = api
+
+    with patch.dict(
+        sys.modules,
+        {
+            "astrbot": astrbot,
+            "astrbot.api": api,
+            "astrbot.api.message_components": components,
+            "astrbot.api.event": events,
+        },
+    ):
+        import core.saver as saver_module
+    return saver_module
+
+
+SAVER = _load_saver_module()
+
+
+def _load_storage_module():
+    """Load the sanitize endpoint without booting the full Web API."""
+    astrbot = types.ModuleType("astrbot")
+    api = types.ModuleType("astrbot.api")
+    logger = logging.getLogger("test_supplement_cleanup_storage")
+    logger.addHandler(logging.NullHandler())
+    api.logger = logger
+    astrbot.api = api
+
+    web = types.ModuleType("astrbot.api.web")
+
+    class _Request:
+        payload = {}
+
+        async def json(self, default=None):
+            return self.payload if self.payload is not None else default
+
+    web.request = _Request()
+    web.json_response = lambda data: {"ok": True, "data": data}
+    web.error_response = lambda message, status_code=500, data=None: {
+        "ok": False,
+        "status_code": status_code,
+        "message": message,
+        "data": data,
+    }
+    api.web = web
+
+    webapi_pkg = types.ModuleType("core.webapi")
+    webapi_pkg.__path__ = [str(ROOT / "core" / "webapi")]
+    base = types.ModuleType("core.webapi.base")
+    base.CHALLENGE_MAX = 100
+    base.CHALLENGE_TTL = 300
+    base.make_challenge = lambda: ("id", "question", 0)
+
+    with patch.dict(
+        sys.modules,
+        {
+            "astrbot": astrbot,
+            "astrbot.api": api,
+            "astrbot.api.web": web,
+            "core.webapi": webapi_pkg,
+            "core.webapi.base": base,
+        },
+    ):
+        spec = importlib.util.spec_from_file_location(
+            "core.webapi.storage", ROOT / "core" / "webapi" / "storage.py"
+        )
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = module
+        spec.loader.exec_module(module)
+    return module, web.request
+
+
+STORAGE, STORAGE_REQUEST = _load_storage_module()
 
 
 class FakeCursor:
@@ -117,12 +205,13 @@ class FakeCursor:
             ]
             self.rowcount = len(self._result)
         elif normalized.startswith("SELECT DISTINCT image_url FROM image_records"):
-            group_id, *urls = params
-            wanted = set(urls)
+            group_id, *bases = params
+            wanted = set(bases)
             found = {
                 image["image_url"]
                 for image in self.images
-                if image["group_id"] == group_id and image["image_url"] in wanted
+                if image["group_id"] == group_id
+                and image_url_base(image["image_url"]) in wanted
             }
             self._result = [(url,) for url in sorted(found)]
             self.rowcount = len(self._result)
@@ -314,6 +403,50 @@ class StripTests(unittest.TestCase):
             "用户文本\n[图片]\n资源链接：https://user.example/user.png",
         )
 
+    def test_extracts_and_strips_multiline_image_metadata(self):
+        raw = (
+            "hello\n"
+            "[消息自带内容补充]\n"
+            "[图片]\n"
+            "摘要：line1\n"
+            "line2\n"
+            "附带文本：text1\n"
+            "text2\n"
+            "资源链接：https://example.com/a.png\n"
+            "[引用目标]\n"
+            "[回复消息ID:123]"
+        )
+        self.assertEqual(
+            extract_supplement_image_urls(raw),
+            ["https://example.com/a.png"],
+        )
+        self.assertEqual(
+            strip_supplement_blocks(raw, {"https://example.com/a.png"}),
+            "hello\n[引用目标]\n[回复消息ID:123]",
+        )
+
+    def test_matches_credential_redacted_and_html_escaped_urls(self):
+        raw = (
+            "hello\n"
+            "[消息自带内容补充]\n"
+            "[图片]\n"
+            "摘要：[惬意]\n"
+            "资源链接：https://multimedia.nt.qq.com.cn/download"
+            "?appid=1407&fileid=abc&spec=0"
+        )
+        stored = (
+            "https://multimedia.nt.qq.com.cn/download"
+            "?appid=1407&amp;fileid=abc&amp;rkey=secret&amp;spec=0"
+        )
+        self.assertEqual(strip_supplement_blocks(raw, {stored}), "hello")
+
+    def test_dashboard_preview_uses_predicted_counts(self):
+        js = (ROOT / "pages" / "dashboard" / "storage.js").read_text(encoding="utf-8")
+        self.assertIn("predicted_updated", js)
+        self.assertIn("predicted_deleted", js)
+        self.assertIn("willUpdate + willDelete === 0", js)
+        self.assertNotIn("data.updated + data.deleted === 0", js)
+
 
 class RewriteTests(unittest.IsolatedAsyncioTestCase):
     def _rows(self):
@@ -432,6 +565,8 @@ class RewriteTests(unittest.IsolatedAsyncioTestCase):
                 "updated": 0,
                 "deleted": 0,
                 "empty": 1,
+                "predicted_updated": 3,
+                "predicted_deleted": 1,
             },
         )
         self.assertEqual(len(rows), 7)
@@ -457,6 +592,8 @@ class RewriteTests(unittest.IsolatedAsyncioTestCase):
                 "updated": 2,
                 "deleted": 1,
                 "empty": 1,
+                "predicted_updated": 2,
+                "predicted_deleted": 1,
             },
         )
         self.assertEqual(rows[0]["content"], "hello\n[引用目标]\n[回复消息ID:123]")
@@ -505,11 +642,153 @@ class RewriteTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["updated"], 1)
         self.assertEqual(result["deleted"], 0)
         self.assertEqual(result["empty"], 1)
+        self.assertEqual(result["predicted_updated"], 1)
+        self.assertEqual(result["predicted_deleted"], 1)
         self.assertEqual(rows[0]["content"], "hello\n[引用目标]\n[回复消息ID:123]")
         self.assertEqual(
             rows[1]["content"],
             "[引用消息自带内容补充]\n[图片]\n资源链接：https://example.com/b.png",
         )
+
+    async def test_historical_cleanup_matches_rkey_and_html_escaped_urls(self):
+        rows = [
+            {
+                "id": 1,
+                "content": (
+                    "hello\n"
+                    "[消息自带内容补充]\n"
+                    "[图片]\n"
+                    "资源链接：https://multimedia.nt.qq.com.cn/download"
+                    "?appid=1407&amp;fileid=abc&amp;spec=0"
+                ),
+                "group_id": "100",
+                "sender_id": "s1",
+                "timestamp": "2026-01-01 10:00:00",
+            }
+        ]
+        images = [
+            {
+                "group_id": "100",
+                "sender_id": "s1",
+                "timestamp": "2026-01-01 10:00:00",
+                "image_url": (
+                    "https://multimedia.nt.qq.com.cn/download"
+                    "?appid=1407&fileid=abc&rkey=secret&spec=0"
+                ),
+            }
+        ]
+        result = await FakeManager(rows, images).sanitize_supplement_blocks()
+        self.assertTrue(result["success"])
+        self.assertEqual(result["matched"], 1)
+        self.assertEqual(result["updated"], 1)
+        self.assertEqual(result["predicted_updated"], 1)
+        self.assertEqual(rows[0]["content"], "hello")
+
+
+class FakePersistMysql:
+    def __init__(self, image_ok):
+        self.image_ok = image_ok
+        self.chat_content = None
+        self.images = []
+
+    async def insert_image_record(self, **kwargs):
+        self.images.append(kwargs["image_url"])
+        return self.image_ok
+
+    async def insert_chat_message(self, **kwargs):
+        self.chat_content = kwargs["content"]
+        return True
+
+
+class PersistCleanupTests(unittest.IsolatedAsyncioTestCase):
+    async def test_image_insert_failure_keeps_summary_in_text(self):
+        mysql = FakePersistMysql(image_ok=False)
+        saver = SAVER.MessageSaver(mysql, None)
+        raw = (
+            "[消息自带内容补充]\n"
+            "[图片]\n"
+            "摘要：[惬意]\n"
+            "资源链接：https://example.com/a.png"
+        )
+        ok = await saver._persist_message(
+            "100",
+            "s1",
+            "name",
+            ["hello", raw],
+            ["https://example.com/a.png"],
+            "m1",
+            rebuffer_on_fail=False,
+        )
+        self.assertFalse(ok)
+        self.assertEqual(mysql.chat_content, "hello\n" + raw)
+
+    async def test_image_insert_success_cleans_summary(self):
+        mysql = FakePersistMysql(image_ok=True)
+        saver = SAVER.MessageSaver(mysql, None)
+        raw = "[消息自带内容补充]\n[图片]\n资源链接：https://example.com/a.png"
+        ok = await saver._persist_message(
+            "100",
+            "s1",
+            "name",
+            ["hello", raw],
+            ["https://example.com/a.png"],
+            "m1",
+            rebuffer_on_fail=False,
+        )
+        self.assertTrue(ok)
+        self.assertEqual(mysql.chat_content, "hello")
+
+    async def test_pre_stored_image_cleans_summary_without_reinsert(self):
+        mysql = FakePersistMysql(image_ok=True)
+        saver = SAVER.MessageSaver(mysql, None)
+        raw = "[消息自带内容补充]\n[图片]\n资源链接：https://example.com/a.png"
+        ok = await saver._persist_message(
+            "100",
+            "s1",
+            "name",
+            ["hello", raw],
+            [],
+            "m1",
+            rebuffer_on_fail=False,
+            pre_stored_urls={"https://example.com/a.png"},
+        )
+        self.assertTrue(ok)
+        self.assertEqual(mysql.chat_content, "hello")
+        self.assertEqual(mysql.images, [])
+
+
+class SanitizeApiTests(unittest.IsolatedAsyncioTestCase):
+    async def test_dry_run_response_includes_predicted_counts(self):
+        class DummyStorage(STORAGE.StorageMixin):
+            def __init__(self):
+                self.mysql_mgr = self
+                self.kwargs = None
+
+            async def sanitize_supplement_blocks(self, **kwargs):
+                self.kwargs = kwargs
+                return {
+                    "success": True,
+                    "scanned": 7,
+                    "matched": 4,
+                    "updated": 0,
+                    "deleted": 0,
+                    "empty": 1,
+                    "predicted_updated": 3,
+                    "predicted_deleted": 1,
+                }
+
+        dummy = DummyStorage()
+        STORAGE_REQUEST.payload = {
+            "time_start": "2026-01-01 00:00:00",
+            "dry_run": True,
+        }
+        response = await dummy.api_sanitize_messages()
+        self.assertTrue(response["ok"])
+        self.assertTrue(dummy.kwargs["dry_run"])
+        self.assertEqual(response["data"]["predicted_updated"], 3)
+        self.assertEqual(response["data"]["predicted_deleted"], 1)
+        self.assertEqual(response["data"]["updated"], 0)
+        self.assertEqual(response["data"]["deleted"], 0)
 
 
 if __name__ == "__main__":

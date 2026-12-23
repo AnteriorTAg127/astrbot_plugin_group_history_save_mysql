@@ -572,12 +572,20 @@ function bindStorageEvents() {
                     showToast("时间范围已变化，请重新预览", "error");
                     return;
                 }
-                const msg = `预检：扫描 ${data.scanned} 条，可改写 ${data.updated} 条，可删除 ${data.deleted} 条`;
+                const willUpdate = data.predicted_updated ?? 0;
+                const willDelete = data.predicted_deleted ?? 0;
+                const msg = `预检：扫描 ${data.scanned} 条，匹配 ${data.matched} 条，`
+                    + `可改写 ${willUpdate} 条，可删除 ${willDelete} 条`;
                 if (sanitizeResultEl) sanitizeResultEl.textContent = msg;
-                sanitizePreview = { key: range.key, data };
-                sanitizeBtn.disabled = data.updated + data.deleted === 0;
+                sanitizePreview = {
+                    key: range.key,
+                    data,
+                    willUpdate,
+                    willDelete,
+                };
+                sanitizeBtn.disabled = willUpdate + willDelete === 0;
                 showToast(
-                    data.updated + data.deleted > 0 ? msg : "预检完成：没有需要清理的消息",
+                    willUpdate + willDelete > 0 ? msg : "预检完成：没有需要清理的消息",
                     "success"
                 );
             } catch (e) {
@@ -596,12 +604,12 @@ function bindStorageEvents() {
                 invalidateSanitizePreview();
                 return;
             }
-            const preview = sanitizePreview.data;
+            const confirmPreview = sanitizePreview;
             const rangeText = range.start || range.end
                 ? `（${range.start || "最早"} 至 ${range.end || "最新"}）`
                 : "（全部时间）";
             const ok = await confirmDialog(
-                `预检显示${rangeText}可改写 ${preview.updated} 条、可删除 ${preview.deleted} 条。`
+                `预检显示${rangeText}可改写 ${confirmPreview.willUpdate} 条、可删除 ${confirmPreview.willDelete} 条。`
                 + "确定执行图片摘要清理吗？此操作不可恢复。"
             );
             if (!ok) return;

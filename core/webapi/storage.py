@@ -315,6 +315,8 @@ class StorageMixin:
                 "updated": result.get("updated", 0),
                 "deleted": result.get("deleted", 0),
                 "empty": result.get("empty", 0),
+                "predicted_updated": result.get("predicted_updated", 0),
+                "predicted_deleted": result.get("predicted_deleted", 0),
             }
             return error_response(
                 "扫描改写未完成（已扫描 "
@@ -344,6 +346,8 @@ class StorageMixin:
                 "updated": result["updated"],
                 "deleted": result["deleted"],
                 "empty": result["empty"],
+                "predicted_updated": result["predicted_updated"],
+                "predicted_deleted": result["predicted_deleted"],
             }
         )
 
