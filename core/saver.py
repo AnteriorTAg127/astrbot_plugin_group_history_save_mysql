@@ -22,6 +22,7 @@ import astrbot.api.message_components as Comp
 from astrbot.api import logger
 from astrbot.api.event import AstrMessageEvent
 
+from .message_cleanup import strip_supplement_blocks
 from .parsing import extract_at_targets, extract_image_urls, extract_reply_id
 
 
@@ -128,6 +129,12 @@ class MessageSaver:
                         text_parts.append(text)
                 elif isinstance(component, Comp.Image):
                     image_count += 1
+
+            # Drop rich-content blocks injected by external plugins (e.g.
+            # angel_eye).  They duplicate images / cards that are already
+            # stored separately and are not human text.
+            cleaned_text = strip_supplement_blocks("\n".join(text_parts))
+            text_parts = [cleaned_text] if cleaned_text else []
 
             # 提取图片原始链接（优先 OneBot 原始事件中的图片消息段）
             image_urls = extract_image_urls(event.message_obj, message_chain)

@@ -525,6 +525,54 @@ function bindStorageEvents() {
         } catch (e) { showToast("清理失败: " + e.message, "error"); }
     });
 
+    const sanitizeBtn = document.getElementById("sanitizeBtn");
+    if (sanitizeBtn) {
+        sanitizeBtn.addEventListener("click", async () => {
+            const toSqlTime = (value, isEnd) => {
+                if (!value) return "";
+                const normalized = value.replace("T", " ");
+                if (normalized.length === 16) return normalized + (isEnd ? ":59" : ":00");
+                return normalized;
+            };
+            const start = toSqlTime(document.getElementById("sanitizeTimeStart").value, false);
+            const end = toSqlTime(document.getElementById("sanitizeTimeEnd").value, true);
+            if (start && end && start > end) {
+                showToast("开始时间不能晚于结束时间", "error");
+                return;
+            }
+            const rangeText = start || end
+                ? `（${start || "最早"} 至 ${end || "最新"}）`
+                : "（全部时间）";
+            const ok = await confirmDialog(
+                `确定要扫描并改写${rangeText}的历史消息补充块吗？此操作会修改历史记录，清理后不可恢复。`
+            );
+            if (!ok) return;
+
+            const resultEl = document.getElementById("sanitizeResult");
+            sanitizeBtn.disabled = true;
+            if (resultEl) resultEl.textContent = "扫描中...";
+            try {
+                const payload = {};
+                if (start) payload.time_start = start;
+                if (end) payload.time_end = end;
+                const data = await bridge.apiPost("messages/sanitize", payload);
+                const msg = `扫描 ${data.scanned} 条，改写 ${data.updated} 条，删除 ${data.deleted} 条`;
+                if (resultEl) resultEl.textContent = msg;
+                showToast(
+                    data.updated + data.deleted > 0 ? msg : "没有需要清理的消息",
+                    "success"
+                );
+                await loadStatus();
+                await loadDailyStats();
+            } catch (e) {
+                if (resultEl) resultEl.textContent = "";
+                showToast("扫描改写失败: " + e.message, "error");
+            } finally {
+                sanitizeBtn.disabled = false;
+            }
+        });
+    }
+
     // 清空所有数据（加减法验证弹窗）
     document.getElementById("purgeBtn").addEventListener("click", () => openPurgeModal());
     document.getElementById("purgeCancelBtn").addEventListener("click", closePurgeModal);

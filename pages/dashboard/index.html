@@ -635,6 +635,34 @@
                 </div>
             </div>
             <div class="section-card">
+                <div class="section-title"><span>🧽 历史消息补充块清理</span></div>
+                <div class="setting-desc">清理旧版本保存的外部插件“消息自带内容补充”富文本块，图片记录和其他辅助块会保留。可限定时间范围，留空表示扫描全部记录。</div>
+                <div class="settings-form sanitize-form">
+                    <div class="setting-item">
+                        <div class="setting-info">
+                            <div class="setting-name">开始时间（可选）</div>
+                            <div class="setting-desc">只处理该时间及之后保存的消息</div>
+                        </div>
+                        <div class="setting-control">
+                            <input type="datetime-local" id="sanitizeTimeStart" class="input input-sm">
+                        </div>
+                    </div>
+                    <div class="setting-item">
+                        <div class="setting-info">
+                            <div class="setting-name">结束时间（可选）</div>
+                            <div class="setting-desc">只处理该时间及之前保存的消息</div>
+                        </div>
+                        <div class="setting-control">
+                            <input type="datetime-local" id="sanitizeTimeEnd" class="input input-sm">
+                        </div>
+                    </div>
+                    <div class="sanitize-actions">
+                        <button id="sanitizeBtn" class="btn btn-primary">扫描并改写</button>
+                        <span id="sanitizeResult" class="setting-desc"></span>
+                    </div>
+                </div>
+            </div>
+            <div class="section-card">
                 <div class="section-title"><span>🧹 数据维护</span></div>
                 <div class="danger-zone">
                     <div class="setting-info">

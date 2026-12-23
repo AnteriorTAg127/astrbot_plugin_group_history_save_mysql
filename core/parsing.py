@@ -28,6 +28,8 @@ from datetime import datetime
 import astrbot.api.message_components as Comp
 from astrbot.api import logger
 
+from .message_cleanup import strip_supplement_blocks
+
 
 def extract_image_urls(message_obj, message_chain) -> list[str]:
     """提取图片的原始 http(s) 链接。
@@ -181,7 +183,7 @@ def parse_onebot_raw_message(raw: dict, group_id: str) -> dict | None:
                 elif seg_type == "reply":
                     reply_id = str(data.get("id") or "")
 
-        text = "\n".join(text_parts)
+        text = strip_supplement_blocks("\n".join(text_parts))
         at_list = ",".join(at_targets)
         if not text and not image_urls:
             return None
