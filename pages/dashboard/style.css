@@ -562,6 +562,14 @@ body {
 
 .setting-actions { padding-top: 4px; }
 
+.sanitize-form { margin-top: 16px; }
+.sanitize-actions {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    flex-wrap: wrap;
+}
+
 .danger-zone {
     display: flex;
     align-items: center;

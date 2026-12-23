@@ -299,6 +299,12 @@ class WebAPIBase:
             ),
             (f"/{PLUGIN_NAME}/stats/daily", self.api_daily_stats, ["GET"], "每日统计"),
             (f"/{PLUGIN_NAME}/clean", self.api_clean, ["POST"], "手动清理"),
+            (
+                f"/{PLUGIN_NAME}/messages/sanitize",
+                self.api_sanitize_messages,
+                ["POST"],
+                "扫描改写历史消息补充块",
+            ),
         ]
 
     def _register_query_routes(self) -> list:

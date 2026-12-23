@@ -6,12 +6,206 @@ _reset_auto_increment 逐字迁移。
 
 from astrbot.api import logger
 
+from ..message_cleanup import (
+    extract_supplement_image_urls,
+    image_url_base,
+    image_url_match_key,
+    strip_supplement_blocks,
+)
+
 # DDL 超时常量（DDL_TIMEOUT_SECONDS）定义于 base.py
 from .base import DDL_TIMEOUT_SECONDS
 
 
 class MaintenanceMixin:
     """数据维护 Mixin：清空全部数据（TRUNCATE 优先，DELETE 回退）。"""
+
+    async def _existing_image_urls(
+        self,
+        cur,
+        group_id: str,
+        image_urls: list[str],
+    ) -> set[str]:
+        """Return candidate URLs that already exist in ``image_records``.
+
+        Stored URLs keep credential query parameters that angel_eye removes
+        from rendered summaries, so SQL narrows by the URL's scheme/host/path
+        prefix and Python compares canonical URL keys.  Quoted images belong
+        to another sender/message, and backfilled images are inserted with
+        their storage time rather than the original message timestamp.
+        """
+        items = list(dict.fromkeys(url for url in image_urls if url))
+        candidate_keys = {key for url in items if (key := image_url_match_key(url))}
+        bases = sorted({base for url in items if (base := image_url_base(url))})
+        existing: set[str] = set()
+        chunk_size = 500
+        for i in range(0, len(bases), chunk_size):
+            chunk = bases[i : i + chunk_size]
+            placeholders = ", ".join(["%s"] * len(chunk))
+            await self._execute(
+                cur,
+                f"""SELECT DISTINCT image_url FROM image_records
+                    WHERE group_id = %s
+                      AND SUBSTRING_INDEX(
+                          SUBSTRING_INDEX(image_url, '#', 1), '?', 1
+                      ) IN ({placeholders})""",
+                [group_id, *chunk],
+                timeout=DDL_TIMEOUT_SECONDS,
+            )
+            rows = await cur.fetchall()
+            for row in rows:
+                if row and row[0] and image_url_match_key(row[0]) in candidate_keys:
+                    existing.add(row[0])
+        return existing
+
+    async def sanitize_supplement_blocks(
+        self,
+        time_start: str | None = None,
+        time_end: str | None = None,
+        group_id: str | None = None,
+        dry_run: bool = False,
+    ) -> dict:
+        """扫描并清理历史消息中的重复图片摘要。
+
+        按主键顺序分块读取 ``chat_history``，在 Python 侧筛选补充块，避免
+        ``content LIKE`` 全表/大范围扫描。只有确认图片链接已存在于同群
+        ``image_records`` 时才移除对应 ``[图片]`` 摘要；卡片、合并转发、
+        视频、文件等无独立存储的富内容保持原样。清理后仍有文本则更新该行，
+        清理后为空则删除该行（避免留下空消息）。
+
+        Args:
+            time_start: 起始时间（``YYYY-MM-DD HH:MM:SS``），None 不限制。
+            time_end: 结束时间（``YYYY-MM-DD HH:MM:SS``），None 不限制。
+            group_id: 群号过滤，None 不限制。
+            dry_run: 为 True 时只统计不改库，便于预检。
+
+        Returns:
+            dict: 包含 ``success``、``scanned``（读取的总行数）、
+            ``matched``（确认可移除图片摘要的行数）、``updated``（成功改写）、
+            ``deleted``（清理后为空并成功删除）、``empty``（matched 中清理后
+            为空的行数）、``predicted_updated`` / ``predicted_deleted``（预检
+            预测值）。异常时 ``success`` 为 False，已完成的改动不会回滚
+            （逐行自动提交），计数保留以便审计。
+        """
+        result = {
+            "success": False,
+            "scanned": 0,
+            "matched": 0,
+            "updated": 0,
+            "deleted": 0,
+            "empty": 0,
+            "predicted_updated": 0,
+            "predicted_deleted": 0,
+        }
+        conditions: list[str] = []
+        params: list = []
+        if group_id:
+            conditions.append("group_id = %s")
+            params.append(group_id)
+        if time_start:
+            conditions.append("timestamp >= %s")
+            params.append(time_start)
+        if time_end:
+            conditions.append("timestamp <= %s")
+            params.append(time_end)
+        conditions.append("id > %s")
+        where = " AND ".join(conditions)
+        batch_size = 500
+
+        try:
+            async with self.pool.acquire() as conn:
+                async with conn.cursor() as cur:
+                    last_id = 0
+                    while True:
+                        await self._execute(
+                            cur,
+                            f"""SELECT id, content, group_id, sender_id, timestamp
+                                FROM chat_history FORCE INDEX (PRIMARY)
+                                WHERE {where}
+                                ORDER BY id ASC
+                                LIMIT %s""",
+                            params + [last_id, batch_size],
+                            timeout=DDL_TIMEOUT_SECONDS,
+                        )
+                        rows = await cur.fetchall()
+                        if not rows:
+                            break
+                        last_id = int(rows[-1][0])
+                        result["scanned"] += len(rows)
+
+                        candidates: list[tuple[int, str, str, list[str]]] = []
+                        candidates_by_group: dict[str, set[str]] = {}
+                        for row_id, content, row_group, _sender_id, _timestamp in rows:
+                            if not isinstance(content, str):
+                                continue
+                            candidate_urls = extract_supplement_image_urls(content)
+                            if not candidate_urls:
+                                continue
+                            candidates.append(
+                                (row_id, content, row_group, candidate_urls)
+                            )
+                            candidates_by_group.setdefault(row_group, set()).update(
+                                candidate_urls
+                            )
+
+                        known_by_group: dict[str, set[str]] = {}
+                        for row_group, urls in candidates_by_group.items():
+                            known_by_group[row_group] = await self._existing_image_urls(
+                                cur, row_group, list(urls)
+                            )
+
+                        for row_id, content, row_group, candidate_urls in candidates:
+                            known_urls = known_by_group.get(row_group, set())
+                            if not known_urls:
+                                continue
+                            cleaned = strip_supplement_blocks(content, known_urls)
+                            if cleaned == content:
+                                continue
+                            result["matched"] += 1
+                            if not cleaned:
+                                result["empty"] += 1
+                                result["predicted_deleted"] += 1
+                            else:
+                                result["predicted_updated"] += 1
+                            if dry_run:
+                                continue
+
+                            if cleaned:
+                                await self._execute(
+                                    cur,
+                                    """UPDATE chat_history
+                                       SET content = %s
+                                       WHERE id = %s AND content = %s""",
+                                    (cleaned, row_id, content),
+                                    timeout=DDL_TIMEOUT_SECONDS,
+                                )
+                                if cur.rowcount > 0:
+                                    result["updated"] += 1
+                            else:
+                                await self._execute(
+                                    cur,
+                                    """DELETE FROM chat_history
+                                       WHERE id = %s AND content = %s""",
+                                    (row_id, content),
+                                    timeout=DDL_TIMEOUT_SECONDS,
+                                )
+                                if cur.rowcount > 0:
+                                    result["deleted"] += 1
+
+                        if len(rows) < batch_size:
+                            break
+            result["success"] = True
+        except Exception as e:
+            logger.error(f"[HistorySave] 扫描改写历史消息失败: {e}")
+
+        outcome = "完成" if result["success"] else "部分完成/失败"
+        logger.info(
+            f"[HistorySave] 图片摘要清理{outcome}"
+            f"{'（预检）' if dry_run else ''}: "
+            f"扫描 {result['scanned']} 条, 匹配 {result['matched']} 条, "
+            f"改写 {result['updated']} 条, 删除 {result['deleted']} 条"
+        )
+        return result
 
     async def purge_all(self) -> dict:
         """清空所有聊天记录和图片记录（不可恢复），并复位自增 ID。

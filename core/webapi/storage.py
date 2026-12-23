@@ -5,11 +5,45 @@ StorageMixin：状态 / 群白名单 / 设置 / 每日统计 / 手动清理 / �
 """
 
 import time
+from datetime import datetime
 
 from astrbot.api import logger
 from astrbot.api.web import error_response, json_response, request
 
 from .base import CHALLENGE_MAX, CHALLENGE_TTL, make_challenge
+
+_SANITIZE_TIME_FORMATS = ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M")
+
+
+def _normalize_sanitize_time(value, field_name: str) -> str | None:
+    """Validate an optional scan boundary and return a MySQL DATETIME string."""
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        raise ValueError(f"{field_name}格式无效")
+    raw = value.strip()
+    if not raw:
+        return None
+    raw = raw.replace("T", " ")
+    parsed = None
+    for fmt in _SANITIZE_TIME_FORMATS:
+        try:
+            parsed = datetime.strptime(raw, fmt)
+            break
+        except ValueError:
+            continue
+    if parsed is None:
+        raise ValueError(f"{field_name}格式无效（应为 YYYY-MM-DD HH:MM:SS）")
+    return parsed.strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _parse_sanitize_bool(value) -> bool:
+    """Accept JSON booleans and their string forms for ``dry_run``."""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, str) and value.strip().lower() in ("true", "false"):
+        return value.strip().lower() == "true"
+    raise ValueError("dry_run 必须为布尔值")
 
 
 class StorageMixin:
@@ -234,6 +268,88 @@ class StorageMixin:
         if deleted >= 0:
             return json_response({"deleted": deleted, "days": days or "配置值"})
         return error_response("清理失败，请检查数据库连接", status_code=500)
+
+    async def api_sanitize_messages(self):
+        """扫描并清理历史聊天记录中可重建的图片摘要。
+
+        请求 JSON 支持可选字段：
+
+        - ``time_start`` / ``time_end``：``YYYY-MM-DD HH:MM:SS`` 或
+          ``YYYY-MM-DDTHH:MM``，省略或空串表示不限制该侧；
+        - ``group_id``：仅处理指定群，省略表示所有群；
+        - ``dry_run``：true 时只统计不修改，默认 false。
+
+        Only ``[图片]`` summaries whose URL is confirmed in ``image_records``
+        are removed.  Cards, forwards, videos, files, voice transcripts and
+        other non-image content are preserved.  When a row becomes empty it is
+        deleted; otherwise its ``content`` is updated with a compare-and-set
+        condition.
+        """
+        payload = await request.json(default={})
+        try:
+            time_start = _normalize_sanitize_time(payload.get("time_start"), "开始时间")
+            time_end = _normalize_sanitize_time(payload.get("time_end"), "结束时间")
+            dry_run = _parse_sanitize_bool(payload.get("dry_run", False))
+        except ValueError as e:
+            return error_response(str(e), status_code=400)
+        if time_start and time_end and time_start > time_end:
+            return error_response("开始时间不能晚于结束时间", status_code=400)
+
+        group_id = None
+        group_raw = payload.get("group_id")
+        if group_raw is not None and str(group_raw).strip() != "":
+            group_id = str(group_raw).strip()
+            if not group_id.isdigit():
+                return error_response("群号必须为数字", status_code=400)
+
+        result = await self.mysql_mgr.sanitize_supplement_blocks(
+            time_start=time_start,
+            time_end=time_end,
+            group_id=group_id,
+            dry_run=dry_run,
+        )
+        if not result.get("success"):
+            partial = {
+                "scanned": result.get("scanned", 0),
+                "matched": result.get("matched", 0),
+                "updated": result.get("updated", 0),
+                "deleted": result.get("deleted", 0),
+                "empty": result.get("empty", 0),
+                "predicted_updated": result.get("predicted_updated", 0),
+                "predicted_deleted": result.get("predicted_deleted", 0),
+            }
+            return error_response(
+                "扫描改写未完成（已扫描 "
+                f"{partial['scanned']} 条、匹配 {partial['matched']} 条、"
+                f"改写 {partial['updated']} 条、删除 {partial['deleted']} 条），"
+                "请检查数据库连接后重试",
+                status_code=500,
+                data=partial,
+            )
+
+        logger.warning(
+            f"[HistorySave] Web 后台{'预检' if dry_run else '执行'}历史消息补充块清理: "
+            f"时间 {time_start or '不限'} ~ {time_end or '不限'}, "
+            f"群 {group_id or '不限'}, "
+            f"扫描 {result['scanned']} 条、匹配 {result['matched']} 条、"
+            f"改写 {result['updated']} 条、删除 {result['deleted']} 条"
+        )
+        return json_response(
+            {
+                "success": True,
+                "dry_run": dry_run,
+                "time_start": time_start,
+                "time_end": time_end,
+                "group_id": group_id,
+                "scanned": result["scanned"],
+                "matched": result["matched"],
+                "updated": result["updated"],
+                "deleted": result["deleted"],
+                "empty": result["empty"],
+                "predicted_updated": result["predicted_updated"],
+                "predicted_deleted": result["predicted_deleted"],
+            }
+        )
 
     async def api_purge_challenge(self):
         """生成随机加减法验证题，用于清空所有数据前的二次确认。"""

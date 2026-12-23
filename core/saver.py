@@ -22,6 +22,7 @@ import astrbot.api.message_components as Comp
 from astrbot.api import logger
 from astrbot.api.event import AstrMessageEvent
 
+from .message_cleanup import clean_live_plain_text
 from .parsing import extract_at_targets, extract_image_urls, extract_reply_id
 
 
@@ -121,16 +122,22 @@ class MessageSaver:
             text_parts = []
             image_count = 0
 
+            # 提取图片原始链接（优先 OneBot 原始事件中的图片消息段）。
+            # 需要先提取，后续只移除确认会单独入库的图片摘要。
+            image_urls = extract_image_urls(event.message_obj, message_chain)
+
             for component in message_chain:
                 if isinstance(component, Comp.Plain):
                     text = component.text.strip()
-                    if text:
-                        text_parts.append(text)
+                    if not text:
+                        continue
+                    # Keep the original text until image rows are confirmed
+                    # stored.  Cleaning before persistence can permanently lose
+                    # a summary when its image insert fails.
+                    text_parts.append(text)
                 elif isinstance(component, Comp.Image):
                     image_count += 1
 
-            # 提取图片原始链接（优先 OneBot 原始事件中的图片消息段）
-            image_urls = extract_image_urls(event.message_obj, message_chain)
             if image_count > 0 and not image_urls:
                 logger.warning("[HistorySave] 图片消息未能提取到原始链接,已跳过入库")
 
@@ -226,6 +233,7 @@ class MessageSaver:
         reply_id: str = "",
         timestamp: datetime | None = None,
         rebuffer_on_fail: bool = True,
+        pre_stored_urls: set[str] | None = None,
     ) -> bool:
         """将一条已解析的消息写入 MySQL（文本记录 + 图片记录）。
 
@@ -235,16 +243,41 @@ class MessageSaver:
             rebuffer_on_fail: 写入失败时是否将失败部分退回 _pending_records 等待
                 下次补录。实时路径为 True；补录路径必须传 False，避免失败记录
                 反复入缓冲形成自引用循环（F5）
+            pre_stored_urls: 已确认存在于 image_records 的图片链接（补库去重
+                路径会先过滤掉这些链接，因此不能只靠本轮插入结果判断摘要可删）
 
         Returns:
             bool: 文本与图片是否全部写入成功
         """
         all_ok = True
 
-        # 保存文本消息
+        # Insert image rows first so text cleanup can be based on confirmed
+        # storage rather than on a URL that was only requested for insertion.
+        stored_urls: set[str] = set(pre_stored_urls or ())
+        failed_urls: list[str] = []
+        for url in image_urls:
+            img_ok = await self.mysql_mgr.insert_image_record(
+                group_id=group_id,
+                sender_id=sender_id,
+                image_url=url,
+                sender_name=sender_name,
+            )
+            if img_ok:
+                stored_urls.add(url)
+            else:
+                all_ok = False
+                failed_urls.append(url)
+
+        # Save text only for the image summaries that are now in the database.
+        cleaned_parts: list[str] = []
+        for part in text_parts:
+            cleaned = clean_live_plain_text(part, stored_urls)
+            if cleaned:
+                cleaned_parts.append(cleaned)
+
         text_ok = True
-        if text_parts:
-            content = "\n".join(text_parts)
+        if cleaned_parts:
+            content = "\n".join(cleaned_parts)
             msg_type = "mixed" if image_urls else "text"
             text_ok = await self.mysql_mgr.insert_chat_message(
                 group_id=group_id,
@@ -260,20 +293,6 @@ class MessageSaver:
             if not text_ok:
                 all_ok = False
 
-        # 保存图片记录（收集失败链接，便于只退回失败部分）
-        failed_urls: list[str] = []
-        for url in image_urls:
-            img_ok = await self.mysql_mgr.insert_image_record(
-                group_id=group_id,
-                sender_id=sender_id,
-                image_url=url,
-                sender_name=sender_name,
-            )
-            if img_ok:
-                continue
-            all_ok = False
-            failed_urls.append(url)
-
         # 写入失败兜底（F5）：仅实时路径把失败部分退回缓冲等待下次补录，
         # 不再静默丢失。只退回失败部分（文本失败 → 保留文本；图片失败 →
         # 仅保留失败链接），补录重放时不会重复写入已成功的部分。
@@ -288,7 +307,7 @@ class MessageSaver:
                 group_id,
                 sender_id,
                 sender_name,
-                text_parts if not text_ok else [],
+                cleaned_parts if not text_ok else [],
                 failed_urls,
                 message_id,
                 at_list=at_list if not text_ok else "",
@@ -440,6 +459,9 @@ class MessageSaver:
                         reply_id=record.get("reply_id", ""),
                         timestamp=record.get("timestamp"),
                         rebuffer_on_fail=False,
+                        pre_stored_urls=set(record["image_urls"]).intersection(
+                            existing_urls
+                        ),
                     )
                     if flushed:
                         ok += 1
