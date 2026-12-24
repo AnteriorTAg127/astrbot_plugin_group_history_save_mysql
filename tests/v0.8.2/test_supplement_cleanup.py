@@ -495,6 +495,70 @@ class StripTests(unittest.TestCase):
             strip_supplement_blocks(raw, {"https://example.com/a.png"}), "hello"
         )
 
+    def test_removes_multiline_and_truncated_card_segments(self):
+        raw = (
+            "hello\n"
+            "[消息自带内容补充]\n"
+            "[JSON卡片：以下为消息自带内容]\n"
+            "标题：line1\n"
+            "line2\n"
+            "文字：desc\n"
+            "[内容较长，余下部分未展开]\n"
+            "[合并转发：以下为转发内容]\n"
+            "[转发条目1]\n"
+            "文件：report.pdf"
+        )
+        self.assertEqual(
+            strip_supplement_blocks(raw),
+            "hello\n"
+            "[消息自带内容补充]\n"
+            "[合并转发：以下为转发内容]\n"
+            "[转发条目1]\n"
+            "文件：report.pdf",
+        )
+
+        raw_xml = (
+            "hello\n"
+            "[消息自带内容补充]\n"
+            "[XML卡片：以下为消息自带内容]\n"
+            "标题内容\n"
+            "line2\n"
+            "[内容较长，余下部分未展开]\n"
+            "[合并转发：以下为转发内容]\n"
+            "[转发条目1]\n"
+            "文件：report.pdf"
+        )
+        self.assertEqual(
+            strip_supplement_blocks(raw_xml),
+            "hello\n"
+            "[消息自带内容补充]\n"
+            "[合并转发：以下为转发内容]\n"
+            "[转发条目1]\n"
+            "文件：report.pdf",
+        )
+
+        self.assertEqual(
+            clean_live_plain_text(
+                "[消息自带内容补充]\n[JSON卡片：以下为消息自带内容]\n标题：line1\nline2"
+            ),
+            "",
+        )
+
+    def test_removes_bare_card_blocks_outside_supplement(self):
+        raw = (
+            "hello\n"
+            "[JSON卡片：以下为消息自带内容]\n"
+            "应用：com.tencent.miniapp_01\n"
+            "标题：line1\n"
+            "line2\n"
+            "[引用目标]\n"
+            "[回复消息ID:123]"
+        )
+        self.assertEqual(
+            strip_supplement_blocks(raw, reply_id="123"),
+            "hello",
+        )
+
     def test_removes_json_invalid_and_xml_card_segments(self):
         for header in (
             "[JSON卡片：原文格式无效或过长]",

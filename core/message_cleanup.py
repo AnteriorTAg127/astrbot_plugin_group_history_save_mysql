@@ -51,7 +51,13 @@ _BLOCK_MARKERS = (
 # supplement or preserved marker starts a new structural block; a bare reply
 # target line inside the preserved content must not end it.
 _PRESERVED_BLOCK_END_MARKERS = SUPPLEMENT_BLOCK_MARKERS + PRESERVED_BLOCK_MARKERS
-_GENERATED_BLOCK_MARKERS = SUPPLEMENT_BLOCK_MARKERS + (REPLY_TARGET_BLOCK_MARKER,)
+_CARD_BLOCK_PREFIXES = (
+    "[JSON卡片：",
+    "[XML卡片：",
+)
+_GENERATED_BLOCK_MARKERS = (
+    SUPPLEMENT_BLOCK_MARKERS + (REPLY_TARGET_BLOCK_MARKER,) + _CARD_BLOCK_PREFIXES
+)
 
 _REPLY_ID_LINE_RE = re.compile(r"^\[回复消息ID:-?\d+\]$")
 # angel_eye renders otherwise unreadable components such as poke events as
@@ -115,25 +121,10 @@ _IMAGE_METADATA_EXACT = ("[消息未提供可直接读取的网页资源地址]"
 # chat table stores only original messages, so card blocks are removed even
 # though the original card payload is not kept here.  Invalid cards are
 # single-line blocks; valid cards carry the followed-by-content marker.
-_CARD_BLOCK_PREFIXES = (
-    "[JSON卡片：",
-    "[XML卡片：",
-)
 _CARD_VALID_HEADERS = (
     "[JSON卡片：以下为消息自带内容]",
     "[XML卡片：以下为消息自带内容]",
 )
-_CARD_METADATA_PREFIXES = (
-    "应用：",
-    "提示：",
-    "标题：",
-    "文字：",
-    "来源：",
-    "类别：",
-    "链接：",
-    "预览图：",
-)
-_CARD_METADATA_EXACT = ("[卡片未提供可读文字或网页资源]",)
 
 # angel_eye removes these query parameters from URLs it renders into a
 # message summary.  Stored ``image_records`` values keep the original URL,
@@ -278,33 +269,53 @@ def _image_segment(lines: list[str], start: int) -> tuple[int, str]:
 def _card_segment(lines: list[str], start: int) -> int:
     """Return the exclusive end of a JSON/XML card summary segment.
 
-    JSON cards use labelled metadata lines.  XML cards contain raw value
-    lines, so they end at the next known rich-segment header or helper
-    marker.  Invalid cards are single-line blocks.
+    JSON/XML card values may contain newlines and angel_eye may append a
+    ``[内容较长，余下部分未展开]`` marker inside the card.  Consume those
+    lines until the next known rich-segment header or helper marker instead
+    of treating every bracketed line as a boundary.  Invalid cards are
+    single-line blocks.
     """
     header = lines[start].strip()
     if header not in _CARD_VALID_HEADERS:
         return start + 1
 
     end = start + 1
-    if header == "[JSON卡片：以下为消息自带内容]":
-        while end < len(lines):
-            line = lines[end].strip()
-            if line in _CARD_METADATA_EXACT or line.startswith(_CARD_METADATA_PREFIXES):
-                end += 1
-                continue
-            break
-        return end
-
     while end < len(lines):
         line = lines[end].strip()
-        if line in _CARD_METADATA_EXACT:
-            end += 1
-            continue
-        if line in _BLOCK_MARKERS or _is_segment_boundary(line):
+        if _is_card_end_marker(line):
             break
         end += 1
     return end
+
+
+def _is_card_end_marker(line: str) -> bool:
+    """Return whether a line starts the next generated segment after a card."""
+    if line in _BLOCK_MARKERS or line in _CARD_VALID_HEADERS:
+        return True
+    if line.startswith(_CARD_BLOCK_PREFIXES):
+        return True
+    if line in (
+        "[图片]",
+        "[语音]",
+        "[视频]",
+        "[文件]",
+        "[Markdown消息：未提供正文]",
+        "[仅展开前20条转发内容]",
+        "[转发条目未提供可读内容]",
+        "[消息未提供可直接读取的网页资源地址]",
+    ):
+        return True
+    if line.startswith(
+        (
+            "[合并转发：",
+            "[转发条目",
+            "[表情:",
+            "[@",
+            "[回复消息ID:",
+        )
+    ):
+        return True
+    return bool(_GENERIC_PLACEHOLDER_RE.match(line))
 
 
 def extract_supplement_image_urls(text: str) -> list[str]:
@@ -470,6 +481,10 @@ def strip_supplement_blocks(
                     continue
             output.append(lines[i])
             i += 1
+            continue
+        if marker.startswith(_CARD_BLOCK_PREFIXES):
+            removed = True
+            i = _card_segment(lines, i)
             continue
         if marker not in SUPPLEMENT_BLOCK_MARKERS:
             output.append(lines[i])
