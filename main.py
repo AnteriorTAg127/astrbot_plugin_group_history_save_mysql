@@ -13,6 +13,7 @@
 """
 
 import asyncio
+import sys
 
 from astrbot.api import AstrBotConfig, logger
 from astrbot.api.event import AstrMessageEvent, filter
@@ -61,7 +62,12 @@ class GroupHistoryPlugin(Star):
         self._init_task = self.bootstrap._init_task
 
     @filter.event_message_type(filter.EventMessageType.GROUP_MESSAGE)
-    @filter.platform_adapter_type(filter.PlatformAdapterType.AIOCQHTTP)
+    # Run before angel_eye (priority sys.maxsize + 1) so the saved event still
+    # contains the original OneBot components instead of generated summaries.
+    @filter.platform_adapter_type(
+        filter.PlatformAdapterType.AIOCQHTTP,
+        priority=sys.maxsize + 2,
+    )
     async def on_group_message(self, event: AstrMessageEvent):
         """监听群消息：按群触发自动补库（重启后首条消息）并保存到 MySQL。
 

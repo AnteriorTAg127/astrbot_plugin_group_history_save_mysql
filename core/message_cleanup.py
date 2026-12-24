@@ -9,13 +9,14 @@ message event:
     资源链接：https://...
 
 Only the ``[图片]`` summary can be rebuilt from this plugin's
-``image_records`` table.  Reply-target ID lines are removed only when they
-match the ``reply_id`` already saved on the chat row; otherwise the block is
-the only surviving copy of the reply relation and is preserved.  Known
-unreadable placeholders (for example ``[poke: 未提供可读内容]``) are removed
-as well.  Other rich summaries (JSON/XML cards, forwards, video, files,
-markdown, ...) have no separate storage here, so they must stay in
-``chat_history.content`` to avoid losing data.
+``image_records`` table.  JSON/XML card blocks are never stored in the main
+table, even though the original card payload is not kept here.  Reply-target
+ID lines are removed only when they match the ``reply_id`` already saved on
+the chat row; otherwise the block is the only surviving copy of the reply
+relation and is preserved.  Known unreadable placeholders (for example
+``[poke: 未提供可读内容]``) are removed as well.  Other rich summaries
+(forwards, video, files, markdown, ...) have no separate storage here, so
+they must stay in ``chat_history.content`` to avoid losing data.
 """
 
 import html
@@ -50,7 +51,13 @@ _BLOCK_MARKERS = (
 # supplement or preserved marker starts a new structural block; a bare reply
 # target line inside the preserved content must not end it.
 _PRESERVED_BLOCK_END_MARKERS = SUPPLEMENT_BLOCK_MARKERS + PRESERVED_BLOCK_MARKERS
-_GENERATED_BLOCK_MARKERS = SUPPLEMENT_BLOCK_MARKERS + (REPLY_TARGET_BLOCK_MARKER,)
+_CARD_BLOCK_PREFIXES = (
+    "[JSON卡片：",
+    "[XML卡片：",
+)
+_GENERATED_BLOCK_MARKERS = (
+    SUPPLEMENT_BLOCK_MARKERS + (REPLY_TARGET_BLOCK_MARKER,) + _CARD_BLOCK_PREFIXES
+)
 
 _REPLY_ID_LINE_RE = re.compile(r"^\[回复消息ID:-?\d+\]$")
 # angel_eye renders otherwise unreadable components such as poke events as
@@ -109,6 +116,30 @@ _IMAGE_METADATA_PREFIXES = (
     "资源ID：",
 )
 _IMAGE_METADATA_EXACT = ("[消息未提供可直接读取的网页资源地址]",)
+
+# angel_eye expands QQ JSON/XML cards into generated text blocks.  The main
+# chat table stores only original messages, so card headers and confirmed
+# metadata fields are removed even though the original card payload is not
+# kept here.  Unlabelled lines are preserved: they may be following Markdown
+# content, and generated JSON/XML card values can also contain newlines, so
+# the two cases cannot be distinguished safely from stored text.
+_CARD_VALID_HEADERS = (
+    "[JSON卡片：以下为消息自带内容]",
+    "[XML卡片：以下为消息自带内容]",
+)
+_CARD_METADATA_PREFIXES = (
+    "应用：",
+    "提示：",
+    "标题：",
+    "文字：",
+    "来源：",
+    "类别：",
+    "链接：",
+    "预览图：",
+)
+_CARD_TRUNCATED_MARKER = "[内容较长，余下部分未展开]"
+_CARD_FALLBACK_MARKERS = ("[卡片未提供可读文字或网页资源]",)
+_GENERIC_RICH_HEADER_RE = re.compile(r"^\[[a-z][a-z0-9_:-]{0,39}\]$")
 
 # angel_eye removes these query parameters from URLs it renders into a
 # message summary.  Stored ``image_records`` values keep the original URL,
@@ -250,6 +281,67 @@ def _image_segment(lines: list[str], start: int) -> tuple[int, str]:
     return end, url
 
 
+def _card_segment(lines: list[str], start: int) -> int:
+    """Return the exclusive end of a JSON/XML card summary segment.
+
+    JSON/XML card values may contain newlines and angel_eye may append a
+    ``[内容较长，余下部分未展开]`` marker inside the card.  Only metadata
+    lines are treated as part of the card; the first unlabelled line ends the
+    segment and is left for the caller.  A later label-looking line is also
+    left untouched because it may be ordinary Markdown text.  Invalid cards
+    are single-line blocks.
+    """
+    header = lines[start].strip()
+    if header not in _CARD_VALID_HEADERS:
+        return start + 1
+
+    end = start + 1
+    while end < len(lines):
+        line = lines[end].strip()
+        if _is_card_end_marker(line):
+            break
+        if line in _CARD_FALLBACK_MARKERS or line == _CARD_TRUNCATED_MARKER:
+            end += 1
+            continue
+        if line.startswith(_CARD_METADATA_PREFIXES):
+            end += 1
+            continue
+        break
+    return end
+
+
+def _is_card_end_marker(line: str) -> bool:
+    """Return whether a line starts the next generated segment after a card."""
+    if line in _BLOCK_MARKERS or line in _CARD_VALID_HEADERS:
+        return True
+    if line.startswith(_CARD_BLOCK_PREFIXES):
+        return True
+    if _GENERIC_RICH_HEADER_RE.match(line):
+        return True
+    if line in (
+        "[图片]",
+        "[语音]",
+        "[视频]",
+        "[文件]",
+        "[Markdown消息：未提供正文]",
+        "[仅展开前20条转发内容]",
+        "[转发条目未提供可读内容]",
+        "[消息未提供可直接读取的网页资源地址]",
+    ):
+        return True
+    if line.startswith(
+        (
+            "[合并转发：",
+            "[转发条目",
+            "[表情:",
+            "[@",
+            "[回复消息ID:",
+        )
+    ):
+        return True
+    return bool(_GENERIC_PLACEHOLDER_RE.match(line))
+
+
 def extract_supplement_image_urls(text: str) -> list[str]:
     """Collect image URLs from image summaries inside supplement blocks.
 
@@ -337,16 +429,18 @@ def strip_supplement_blocks(
     known_image_urls: set[str] | frozenset[str] | None = None,
     reply_id: str = "",
 ) -> str:
-    """Remove generated image summaries and duplicate helper blocks.
+    """Remove generated image summaries, card blocks and duplicate helpers.
 
-    Non-image rich summaries and all human text are preserved.  Preserved
-    helper blocks (voice transcripts and quoted-message bodies) are copied
-    verbatim, so generated-looking lines inside them are not treated as
-    top-level blocks.  A ``[图片]``
-    segment is removed only when its direct ``资源链接：`` URL is present in
-    ``known_image_urls``.  Image segments without a direct URL, or whose URL
-    is not known to be stored, are kept as a lossless fallback.  The following
-    machine-generated blocks are removed without an image lookup:
+    Other rich summaries and all human text are preserved.  Preserved helper
+    blocks (voice transcripts and quoted-message bodies) are copied verbatim,
+    so generated-looking lines inside them are not treated as top-level
+    blocks.  JSON/XML card headers and confirmed metadata lines are removed;
+    an unlabelled line after a card is kept because it may be a following
+    Markdown segment.  A ``[图片]`` segment is removed only when its direct
+    ``资源链接：`` URL is present in ``known_image_urls``.  Image segments
+    without a direct URL, or whose URL is not known to be stored, are kept as
+    a lossless fallback.  The following machine-generated blocks are removed
+    without an image lookup:
 
     - a ``[引用目标]`` ID line matching the saved ``reply_id``; unmatched
       IDs stay inside the block, and the block is kept intact when
@@ -354,6 +448,9 @@ def strip_supplement_blocks(
     - a supplement segment that is only a known generated
       ``[kind: 未提供可读内容]`` placeholder (for example
       ``[poke: 未提供可读内容]``).
+    - a generated JSON/XML card header and its confirmed metadata fields;
+      unlabelled lines after the card are kept because they may be following
+      Markdown content or a multiline card value.
 
     Args:
         text: Raw message content assembled from ``Comp.Plain`` parts or from
@@ -380,6 +477,10 @@ def strip_supplement_blocks(
     i = 0
     while i < len(lines):
         marker = lines[i].strip()
+        if marker in _CARD_FALLBACK_MARKERS or marker == _CARD_TRUNCATED_MARKER:
+            removed = True
+            i += 1
+            continue
         if marker in PRESERVED_BLOCK_MARKERS:
             end = i + 1
             while (
@@ -413,6 +514,10 @@ def strip_supplement_blocks(
             output.append(lines[i])
             i += 1
             continue
+        if marker.startswith(_CARD_BLOCK_PREFIXES):
+            removed = True
+            i = _card_segment(lines, i)
+            continue
         if marker not in SUPPLEMENT_BLOCK_MARKERS:
             output.append(lines[i])
             i += 1
@@ -433,6 +538,14 @@ def strip_supplement_blocks(
                 output.extend(lines[i:end])
                 has_content = True
                 i = end
+                continue
+            if stripped in _CARD_FALLBACK_MARKERS or stripped == _CARD_TRUNCATED_MARKER:
+                removed = True
+                i += 1
+                continue
+            if stripped.startswith(_CARD_BLOCK_PREFIXES):
+                removed = True
+                i = _card_segment(lines, i)
                 continue
             if _GENERIC_PLACEHOLDER_RE.match(stripped):
                 removed = True
