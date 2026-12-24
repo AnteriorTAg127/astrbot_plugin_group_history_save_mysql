@@ -309,9 +309,7 @@ class StripTests(unittest.TestCase):
             user_text,
         )
         card = "[消息自带内容补充]\n[JSON卡片：以下为消息自带内容]\n标题：keep"
-        self.assertEqual(
-            clean_live_plain_text(card, {"https://example.com/a.png"}), card
-        )
+        self.assertEqual(clean_live_plain_text(card, {"https://example.com/a.png"}), "")
 
     def test_strips_direct_image_and_reply_target_blocks(self):
         raw = (
@@ -418,7 +416,7 @@ class StripTests(unittest.TestCase):
             "hello\n[引用目标]",
         )
 
-    def test_mixed_supplement_keeps_non_placeholder_content(self):
+    def test_mixed_supplement_removes_poke_and_card_content(self):
         raw = (
             "hello\n"
             "[消息自带内容补充]\n"
@@ -426,10 +424,7 @@ class StripTests(unittest.TestCase):
             "[JSON卡片：以下为消息自带内容]\n"
             "标题：keep"
         )
-        self.assertEqual(
-            strip_supplement_blocks(raw),
-            "hello\n[消息自带内容补充]\n[JSON卡片：以下为消息自带内容]\n标题：keep",
-        )
+        self.assertEqual(strip_supplement_blocks(raw), "hello")
 
     def test_live_cleanup_drops_poke_and_reply_target_components(self):
         self.assertEqual(
@@ -460,21 +455,33 @@ class StripTests(unittest.TestCase):
             strip_supplement_blocks(raw, {"https://example.com/other.png"}), raw
         )
 
-    def test_keeps_non_image_rich_blocks(self):
+    def test_removes_cards_but_keeps_other_rich_blocks(self):
         raw = (
             "hello\n"
             "[消息自带内容补充]\n"
             "[JSON卡片：以下为消息自带内容]\n"
+            "应用：com.tencent.miniapp_01\n"
+            "提示：[QQ小程序]刷大红了\n"
             "标题：重要卡片\n"
+            "文字：刷大红了\n"
+            "来源：哔哩哔哩\n"
+            "类别：小程序\n"
+            "链接：https://b23.tv/VUF2FRK\n"
+            "预览图：https://example.com/preview.png\n"
             "[合并转发：以下为转发内容]\n"
             "[转发条目1]\n"
             "文件：report.pdf"
         )
         self.assertEqual(
-            strip_supplement_blocks(raw, {"https://example.com/a.png"}), raw
+            strip_supplement_blocks(raw, {"https://example.com/a.png"}),
+            "hello\n"
+            "[消息自带内容补充]\n"
+            "[合并转发：以下为转发内容]\n"
+            "[转发条目1]\n"
+            "文件：report.pdf",
         )
 
-    def test_removes_only_image_segment_from_mixed_block(self):
+    def test_removes_image_and_card_from_mixed_block(self):
         raw = (
             "hello\n"
             "[消息自带内容补充]\n"
@@ -485,8 +492,36 @@ class StripTests(unittest.TestCase):
             "标题：保留卡片"
         )
         self.assertEqual(
-            strip_supplement_blocks(raw, {"https://example.com/a.png"}),
-            "hello\n[消息自带内容补充]\n[JSON卡片：以下为消息自带内容]\n标题：保留卡片",
+            strip_supplement_blocks(raw, {"https://example.com/a.png"}), "hello"
+        )
+
+    def test_removes_json_invalid_and_xml_card_segments(self):
+        for header in (
+            "[JSON卡片：原文格式无效或过长]",
+            "[XML卡片：原文格式无效或过长]",
+            "[XML卡片：未解析含实体声明的内容]",
+            "[XML卡片：原文解析失败]",
+        ):
+            raw = f"hello\n[消息自带内容补充]\n{header}"
+            self.assertEqual(strip_supplement_blocks(raw), "hello")
+
+        raw = (
+            "hello\n"
+            "[消息自带内容补充]\n"
+            "[XML卡片：以下为消息自带内容]\n"
+            "标题内容\n"
+            "链接：https://example.com/card\n"
+            "[合并转发：以下为转发内容]\n"
+            "[转发条目1]\n"
+            "文件：report.pdf"
+        )
+        self.assertEqual(
+            strip_supplement_blocks(raw),
+            "hello\n"
+            "[消息自带内容补充]\n"
+            "[合并转发：以下为转发内容]\n"
+            "[转发条目1]\n"
+            "文件：report.pdf",
         )
 
     def test_extracts_urls_only_from_supplement_blocks(self):
@@ -678,11 +713,11 @@ class RewriteTests(unittest.IsolatedAsyncioTestCase):
             {
                 "success": True,
                 "scanned": 7,
-                "matched": 4,
+                "matched": 5,
                 "updated": 0,
                 "deleted": 0,
                 "empty": 1,
-                "predicted_updated": 3,
+                "predicted_updated": 4,
                 "predicted_deleted": 1,
             },
         )
@@ -705,11 +740,11 @@ class RewriteTests(unittest.IsolatedAsyncioTestCase):
             {
                 "success": True,
                 "scanned": 6,
-                "matched": 3,
-                "updated": 2,
+                "matched": 4,
+                "updated": 3,
                 "deleted": 1,
                 "empty": 1,
-                "predicted_updated": 2,
+                "predicted_updated": 3,
                 "predicted_deleted": 1,
             },
         )
@@ -719,8 +754,8 @@ class RewriteTests(unittest.IsolatedAsyncioTestCase):
             rows[2]["content"],
             "other\n[消息自带内容补充]\n[图片]\n资源链接：https://example.com/c.png",
         )
-        self.assertIn("important", rows[3]["content"])
-        self.assertIn("keep", rows[4]["content"])
+        self.assertEqual(rows[3]["content"], "card")
+        self.assertEqual(rows[4]["content"], "mixed")
         self.assertIn("https://example.com/e.png", rows[5]["content"])
 
     async def test_running_twice_is_idempotent_and_keeps_unstored_images(self):
@@ -728,13 +763,13 @@ class RewriteTests(unittest.IsolatedAsyncioTestCase):
         manager = FakeManager(rows, self._images())
         first = await manager.sanitize_supplement_blocks()
         second = await manager.sanitize_supplement_blocks()
-        self.assertEqual(first["updated"], 3)
+        self.assertEqual(first["updated"], 4)
         self.assertEqual(first["deleted"], 1)
         self.assertTrue(second["success"])
         self.assertEqual(second["matched"], 0)
         self.assertEqual([row["id"] for row in rows], [1, 3, 4, 5, 6, 7])
         self.assertEqual(rows[2]["content"], "other")
-        self.assertIn("keep", rows[4]["content"])
+        self.assertEqual(rows[4]["content"], "mixed")
         self.assertIn("https://example.com/e.png", rows[5]["content"])
 
     async def test_scan_uses_primary_key_ranges_and_maintenance_timeout(self):
@@ -856,10 +891,7 @@ class RewriteTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([row["id"] for row in rows], [2, 3, 4])
         self.assertEqual(rows[0]["content"], "hello")
         self.assertEqual(rows[1]["content"], "hello\n[引用目标]\n用户文本")
-        self.assertEqual(
-            rows[2]["content"],
-            "hello\n[消息自带内容补充]\n[JSON卡片：以下为消息自带内容]\n标题：keep",
-        )
+        self.assertEqual(rows[2]["content"], "hello")
         self.assertFalse(any("image_records" in sql for sql, _, _ in manager.calls))
 
     async def test_historical_cleanup_preserves_unverified_reply_targets(self):
@@ -936,6 +968,32 @@ class RewriteTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(result["empty"], 1)
         self.assertEqual(result["predicted_updated"], 1)
         self.assertEqual(result["predicted_deleted"], 0)
+        self.assertEqual(len(rows), 1)
+        self.assertEqual(rows[0]["content"], "")
+        self.assertEqual(rows[0]["reply_id"], "123")
+
+    async def test_historical_cleanup_keeps_empty_card_reply_row(self):
+        rows = [
+            {
+                "id": 1,
+                "content": (
+                    "[消息自带内容补充]\n"
+                    "[JSON卡片：以下为消息自带内容]\n"
+                    "应用：com.tencent.miniapp_01\n"
+                    "标题：哔哩哔哩"
+                ),
+                "group_id": "100",
+                "sender_id": "s1",
+                "timestamp": "2026-01-01 10:00:00",
+                "reply_id": "123",
+            }
+        ]
+        result = await FakeManager(rows, []).sanitize_supplement_blocks()
+        self.assertTrue(result["success"])
+        self.assertEqual(result["matched"], 1)
+        self.assertEqual(result["updated"], 1)
+        self.assertEqual(result["deleted"], 0)
+        self.assertEqual(result["empty"], 1)
         self.assertEqual(len(rows), 1)
         self.assertEqual(rows[0]["content"], "")
         self.assertEqual(rows[0]["reply_id"], "123")

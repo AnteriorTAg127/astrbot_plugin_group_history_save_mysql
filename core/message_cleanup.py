@@ -9,13 +9,14 @@ message event:
     资源链接：https://...
 
 Only the ``[图片]`` summary can be rebuilt from this plugin's
-``image_records`` table.  Reply-target ID lines are removed only when they
-match the ``reply_id`` already saved on the chat row; otherwise the block is
-the only surviving copy of the reply relation and is preserved.  Known
-unreadable placeholders (for example ``[poke: 未提供可读内容]``) are removed
-as well.  Other rich summaries (JSON/XML cards, forwards, video, files,
-markdown, ...) have no separate storage here, so they must stay in
-``chat_history.content`` to avoid losing data.
+``image_records`` table.  JSON/XML card blocks are never stored in the main
+table, even though the original card payload is not kept here.  Reply-target
+ID lines are removed only when they match the ``reply_id`` already saved on
+the chat row; otherwise the block is the only surviving copy of the reply
+relation and is preserved.  Known unreadable placeholders (for example
+``[poke: 未提供可读内容]``) are removed as well.  Other rich summaries
+(forwards, video, files, markdown, ...) have no separate storage here, so
+they must stay in ``chat_history.content`` to avoid losing data.
 """
 
 import html
@@ -109,6 +110,30 @@ _IMAGE_METADATA_PREFIXES = (
     "资源ID：",
 )
 _IMAGE_METADATA_EXACT = ("[消息未提供可直接读取的网页资源地址]",)
+
+# angel_eye expands QQ JSON/XML cards into generated text blocks.  The main
+# chat table stores only original messages, so card blocks are removed even
+# though the original card payload is not kept here.  Invalid cards are
+# single-line blocks; valid cards carry the followed-by-content marker.
+_CARD_BLOCK_PREFIXES = (
+    "[JSON卡片：",
+    "[XML卡片：",
+)
+_CARD_VALID_HEADERS = (
+    "[JSON卡片：以下为消息自带内容]",
+    "[XML卡片：以下为消息自带内容]",
+)
+_CARD_METADATA_PREFIXES = (
+    "应用：",
+    "提示：",
+    "标题：",
+    "文字：",
+    "来源：",
+    "类别：",
+    "链接：",
+    "预览图：",
+)
+_CARD_METADATA_EXACT = ("[卡片未提供可读文字或网页资源]",)
 
 # angel_eye removes these query parameters from URLs it renders into a
 # message summary.  Stored ``image_records`` values keep the original URL,
@@ -250,6 +275,38 @@ def _image_segment(lines: list[str], start: int) -> tuple[int, str]:
     return end, url
 
 
+def _card_segment(lines: list[str], start: int) -> int:
+    """Return the exclusive end of a JSON/XML card summary segment.
+
+    JSON cards use labelled metadata lines.  XML cards contain raw value
+    lines, so they end at the next known rich-segment header or helper
+    marker.  Invalid cards are single-line blocks.
+    """
+    header = lines[start].strip()
+    if header not in _CARD_VALID_HEADERS:
+        return start + 1
+
+    end = start + 1
+    if header == "[JSON卡片：以下为消息自带内容]":
+        while end < len(lines):
+            line = lines[end].strip()
+            if line in _CARD_METADATA_EXACT or line.startswith(_CARD_METADATA_PREFIXES):
+                end += 1
+                continue
+            break
+        return end
+
+    while end < len(lines):
+        line = lines[end].strip()
+        if line in _CARD_METADATA_EXACT:
+            end += 1
+            continue
+        if line in _BLOCK_MARKERS or _is_segment_boundary(line):
+            break
+        end += 1
+    return end
+
+
 def extract_supplement_image_urls(text: str) -> list[str]:
     """Collect image URLs from image summaries inside supplement blocks.
 
@@ -337,12 +394,12 @@ def strip_supplement_blocks(
     known_image_urls: set[str] | frozenset[str] | None = None,
     reply_id: str = "",
 ) -> str:
-    """Remove generated image summaries and duplicate helper blocks.
+    """Remove generated image summaries, card blocks and duplicate helpers.
 
-    Non-image rich summaries and all human text are preserved.  Preserved
-    helper blocks (voice transcripts and quoted-message bodies) are copied
-    verbatim, so generated-looking lines inside them are not treated as
-    top-level blocks.  A ``[图片]``
+    Other rich summaries and all human text are preserved.  Preserved helper
+    blocks (voice transcripts and quoted-message bodies) are copied verbatim,
+    so generated-looking lines inside them are not treated as top-level
+    blocks.  JSON/XML card segments are always removed.  A ``[图片]``
     segment is removed only when its direct ``资源链接：`` URL is present in
     ``known_image_urls``.  Image segments without a direct URL, or whose URL
     is not known to be stored, are kept as a lossless fallback.  The following
@@ -354,6 +411,7 @@ def strip_supplement_blocks(
     - a supplement segment that is only a known generated
       ``[kind: 未提供可读内容]`` placeholder (for example
       ``[poke: 未提供可读内容]``).
+    - a generated JSON/XML card segment.
 
     Args:
         text: Raw message content assembled from ``Comp.Plain`` parts or from
@@ -433,6 +491,10 @@ def strip_supplement_blocks(
                 output.extend(lines[i:end])
                 has_content = True
                 i = end
+                continue
+            if stripped.startswith(_CARD_BLOCK_PREFIXES):
+                removed = True
+                i = _card_segment(lines, i)
                 continue
             if _GENERIC_PLACEHOLDER_RE.match(stripped):
                 removed = True
