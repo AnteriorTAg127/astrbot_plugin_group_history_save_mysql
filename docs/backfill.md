@@ -44,7 +44,8 @@
    `(group_id, image_url)` 比对 `image_records` 已存在记录（跳过），单条消息内重复 URL 只入一次；
    **按最旧→最新顺序写入**，保持自增 id 与时间单调（v0.6.1）
 8. **入库**：文本消息写入 `chat_history`（message_type 按有无图片 text/mixed，at_list/reply_id/真实
-   时间戳透传），图片 URL 逐条写入 `image_records`；单条失败记 error 不中断该群
+   时间戳透传）；纯回复或图片+回复消息即使正文为空也会写入带 `reply_id` 的记录；图片 URL
+   逐条写入 `image_records`；单条失败记 error 不中断该群
 9. **收尾（v0.6.1）**：补库完成后，把该群门控期间缓冲的实时消息带去重写入，再触发快照启动回填
    （节流），使回填历史纳入快照层
 10. **汇总日志**：每群完成输出 `[HistorySave] 重载自动补库` 汇总（拉取/新增文本/新增图片/跳过计数），

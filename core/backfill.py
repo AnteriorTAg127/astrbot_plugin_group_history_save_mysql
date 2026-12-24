@@ -41,10 +41,14 @@ BACKFILL_OVERLAP_THRESHOLD = (
 )
 ROUND_DELAY_SECONDS = 0.3  # 轮间延迟（秒），规避协议端限频
 DEFAULT_TIMEOUT = 15  # 协议端调用超时（秒）
-BACKFILL_HOURS_DEFAULT = 12  # 默认窗口小时数（无记录群回退用 / force 指令不传 hours 时）
+BACKFILL_HOURS_DEFAULT = (
+    12  # 默认窗口小时数（无记录群回退用 / force 指令不传 hours 时）
+)
 BACKFILL_HOURS_MIN = 1  # 窗口下限
 BACKFILL_HOURS_MAX = 168  # 窗口上限（7 天）
-BACKFILL_OVERLAP_MINUTES = 5  # 最后记录时间往前偏移的重叠量（分钟），兜住时间口径小偏差与边界漏拉
+BACKFILL_OVERLAP_MINUTES = (
+    5  # 最后记录时间往前偏移的重叠量（分钟），兜住时间口径小偏差与边界漏拉
+)
 SNAPSHOT_BACKFILL_THROTTLE = 60  # 快照回填节流秒数（连续多群补库只触发一次）
 
 _ZERO_COUNTS = {
@@ -73,7 +77,7 @@ def _raw_text_content(raw: dict) -> str:
 
 
 def _raw_has_extractable_content(raw: dict) -> bool:
-    """判断消息是否含可入库的文本或 http(s) 图片链接。
+    """判断消息是否含可入库的文本、图片链接、回复目标或有效 @ 目标。
 
     用于区分「正常跳过」与「真解析失败」：图片 URL 非 http（NapCat 等返回本地
     路径）、视频/表情/语音等无文本无 http 图片的消息是正常历史内容，不算失败；
@@ -98,6 +102,10 @@ def _raw_has_extractable_content(raw: dict) -> bool:
             file = data.get("file")
             if isinstance(file, str) and file.startswith(("http://", "https://")):
                 return True
+        if seg_type == "reply" and str(data.get("id") or ""):
+            return True
+        if seg_type == "at" and str(data.get("qq") or "").isdigit():
+            return True
     return False
 
 
@@ -134,7 +142,9 @@ class ReloadBackfill:
         self.saver = saver  # MessageSaver（补库门控缓冲；None 时 begin/end 防御性跳过）
         self.stats_service = stats_service  # StatsService（快照回填收尾链）
         self._backfilled_groups: set[str] = set()  # 本重启周期已补库的群（每群一次）
-        self._active_groups: set[str] = set()  # 正在跑补库的群（防自动触发与 force 指令并发重复跑）
+        self._active_groups: set[str] = (
+            set()
+        )  # 正在跑补库的群（防自动触发与 force 指令并发重复跑）
         self._tasks: set[asyncio.Task] = set()  # 在跑补库任务
         self._last_snapshot_ts = 0.0  # 快照回填节流时间戳（monotonic 秒）
 
@@ -446,7 +456,7 @@ class ReloadBackfill:
                         client.api.call_action("get_group_msg_history", **params),
                         timeout=DEFAULT_TIMEOUT,
                     )
-                except asyncio.TimeoutError:
+                except TimeoutError:
                     logger.warning(
                         "[HistorySave] 重载自动补库：群 %s 第 %d 轮拉取超时（>%ds），"
                         "group_id=%s, message_seq=%s",
@@ -612,14 +622,14 @@ class ReloadBackfill:
             parse_failed = 0
             for raw in raw_messages:
                 # 区分「正常跳过」（图片本地路径/视频/表情等无可提取内容）与
-                # 「真有文本或 http 图片但解析失败」
-                has_text_image = _raw_has_extractable_content(raw)
+                # 「真有文本、图片、回复目标或 @ 目标但解析失败」
+                has_extractable = _raw_has_extractable_content(raw)
                 try:
                     item = parse_onebot_raw_message(raw, group_id)
                 except Exception:
                     item = None
                 if item is None:
-                    if has_text_image:
+                    if has_extractable:
                         parse_failed += 1
                         logger.debug(
                             "[HistorySave] 重载自动补库：解析单条消息失败（群 %s），已跳过",
@@ -631,7 +641,7 @@ class ReloadBackfill:
                 parsed.append(item)
             if parse_failed > 0:
                 logger.warning(
-                    "[HistorySave] 重载自动补库：群 %s 有 %d 条含文本/图片的消息解析失败"
+                    "[HistorySave] 重载自动补库：群 %s 有 %d 条含文本/图片/回复/@ 的消息解析失败"
                     "被跳过，需核查协议端消息结构",
                     group_id,
                     parse_failed,
@@ -660,7 +670,7 @@ class ReloadBackfill:
                 )
 
             # 6) 逐条入库：空 message_id 跳过（F4）；message_id 已存在跳过；
-            #    文本/图片分别入库，单条失败不中断
+            #    聊天记录/图片分别入库，单条失败不中断
             skipped = 0
             inserted_text = 0
             inserted_images = 0
@@ -676,7 +686,8 @@ class ReloadBackfill:
                     continue
                 text = item["text"]
                 image_urls = item["image_urls"]
-                if text:
+                reply_id = item["reply_id"]
+                if text or reply_id or item["at_list"]:
                     text_ok = await self.mysql_mgr.insert_chat_message(
                         group_id=group_id,
                         sender_id=item["sender_id"],
@@ -685,7 +696,7 @@ class ReloadBackfill:
                         content=text,
                         message_id=item["message_id"],
                         at_list=item["at_list"],
-                        reply_id=item["reply_id"],
+                        reply_id=reply_id,
                         timestamp=item["timestamp"],
                     )
                     if text_ok:

@@ -123,7 +123,7 @@ class MessageSaver:
             image_count = 0
 
             # 提取图片原始链接（优先 OneBot 原始事件中的图片消息段）。
-            # 需要先提取，后续只移除确认会单独入库的图片摘要。
+            # 需要先提取，后续只移除确认会单独入库的图片摘要和其他可重建块。
             image_urls = extract_image_urls(event.message_obj, message_chain)
 
             for component in message_chain:
@@ -146,7 +146,7 @@ class MessageSaver:
             at_list_str = ",".join(at_targets)
             reply_id = extract_reply_id(event)
 
-            if not text_parts and not image_urls:
+            if not text_parts and not image_urls and not reply_id and not at_list_str:
                 return
 
             if not self._initialized or group_id in self._backfill_groups:
@@ -271,12 +271,15 @@ class MessageSaver:
         # Save text only for the image summaries that are now in the database.
         cleaned_parts: list[str] = []
         for part in text_parts:
-            cleaned = clean_live_plain_text(part, stored_urls)
+            cleaned = clean_live_plain_text(part, stored_urls, reply_id)
             if cleaned:
                 cleaned_parts.append(cleaned)
 
         text_ok = True
-        if cleaned_parts:
+        # A reply-only message can become textless after its generated
+        # [引用目标] block is removed.  Keep a chat row whenever reply_id
+        # exists so the reply relation is not lost.
+        if cleaned_parts or reply_id or at_list:
             content = "\n".join(cleaned_parts)
             msg_type = "mixed" if image_urls else "text"
             text_ok = await self.mysql_mgr.insert_chat_message(

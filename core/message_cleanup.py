@@ -9,9 +9,13 @@ message event:
     资源链接：https://...
 
 Only the ``[图片]`` summary can be rebuilt from this plugin's
-``image_records`` table.  Other rich summaries (JSON/XML cards, forwards,
-video, files, markdown, ...) have no separate storage here, so they must stay
-in ``chat_history.content`` to avoid losing data.
+``image_records`` table.  Reply-target ID lines are removed only when they
+match the ``reply_id`` already saved on the chat row; otherwise the block is
+the only surviving copy of the reply relation and is preserved.  Known
+unreadable placeholders (for example ``[poke: 未提供可读内容]``) are removed
+as well.  Other rich summaries (JSON/XML cards, forwards, video, files,
+markdown, ...) have no separate storage here, so they must stay in
+``chat_history.content`` to avoid losing data.
 """
 
 import html
@@ -31,10 +35,66 @@ SUPPLEMENT_BLOCK_MARKERS = (
 PRESERVED_BLOCK_MARKERS = (
     "[语音转写（已成功识别）]",
     "[引用消息正文]",
-    "[引用目标]",
 )
 
-_BLOCK_MARKERS = SUPPLEMENT_BLOCK_MARKERS + PRESERVED_BLOCK_MARKERS
+# Generated reply-target blocks duplicate the reply_id column already stored
+# in chat_history and can be removed safely when their body is a pure list of
+# machine-formatted reply IDs.
+REPLY_TARGET_BLOCK_MARKER = "[引用目标]"
+
+_BLOCK_MARKERS = (
+    SUPPLEMENT_BLOCK_MARKERS + PRESERVED_BLOCK_MARKERS + (REPLY_TARGET_BLOCK_MARKER,)
+)
+# A preserved block may contain generated-looking lines (including
+# ``[引用目标]``) as part of its human/quoted content.  Only a following
+# supplement or preserved marker starts a new structural block; a bare reply
+# target line inside the preserved content must not end it.
+_PRESERVED_BLOCK_END_MARKERS = SUPPLEMENT_BLOCK_MARKERS + PRESERVED_BLOCK_MARKERS
+_GENERATED_BLOCK_MARKERS = SUPPLEMENT_BLOCK_MARKERS + (REPLY_TARGET_BLOCK_MARKER,)
+
+_REPLY_ID_LINE_RE = re.compile(r"^\[回复消息ID:-?\d+\]$")
+# angel_eye renders otherwise unreadable components such as poke events as
+# a single bracketed placeholder line.  The kind comes from
+# ``str(component.type).lower()``, so AstrBot's CamelCase ``ComponentType``
+# values become names without underscores (for example ``ButtonInteraction``
+# becomes ``buttoninteraction``).  Restrict the kind to known component names
+# so ordinary user text shaped like ``[foo：未提供可读内容]`` survives.
+_UNREADABLE_PLACEHOLDER_KINDS = frozenset(
+    {
+        # Current AstrBot ComponentType values, lowercased by angel_eye.
+        "actionrow",
+        "button",
+        "buttoninteraction",
+        "contact",
+        "dice",
+        "interactiveview",
+        "location",
+        "music",
+        "nodes",
+        "poke",
+        "rps",
+        "shake",
+        "share",
+        "uiinteraction",
+        "unknown",
+        # Legacy/OneBot segment names that can remain in stored history.
+        "ark",
+        "bface",
+        "bigface",
+        "c2c",
+        "gift",
+        "honor",
+        "mface",
+        "redbag",
+        "view_context",
+        "未知消息类型",
+    }
+)
+_GENERIC_PLACEHOLDER_RE = re.compile(
+    r"^\[(?:"
+    + "|".join(sorted(_UNREADABLE_PLACEHOLDER_KINDS))
+    + r")\s*[:：]\s*未提供可读内容\]$"
+)
 
 # Metadata lines emitted by angel_eye's image summary renderer.  They are
 # used to find the end of one ``[图片]`` segment without touching following
@@ -233,8 +293,22 @@ def extract_supplement_image_urls(text: str) -> list[str]:
     return urls
 
 
+def has_generated_blocks(text: str) -> bool:
+    """Return whether ``text`` contains a marker emitted by external plugins.
+
+    This is only a cheap pre-filter for scanning; a text can contain a marker
+    and still be preserved by :func:`strip_supplement_blocks` when the
+    following content is not a safe generated block.
+    """
+    if not isinstance(text, str) or not text:
+        return False
+    return any(marker in text for marker in _GENERATED_BLOCK_MARKERS)
+
+
 def clean_live_plain_text(
-    text: str, known_image_urls: set[str] | frozenset[str] | None = None
+    text: str,
+    known_image_urls: set[str] | frozenset[str] | None = None,
+    reply_id: str = "",
 ) -> str:
     """Clean one independent Plain component on the live message path.
 
@@ -245,31 +319,47 @@ def clean_live_plain_text(
     Args:
         text: Text of one ``Comp.Plain`` component.
         known_image_urls: Image URLs confirmed to exist in ``image_records``.
+        reply_id: Reply target already saved on this message, if any.  Only
+            reply-target ID lines matching this value are removed.
 
     Returns:
         The cleaned text for a generated component, otherwise ``text``.
     """
     if not isinstance(text, str) or not text:
         return text if isinstance(text, str) else ""
-    if not text.startswith(SUPPLEMENT_BLOCK_MARKERS):
+    if not text.startswith(_GENERATED_BLOCK_MARKERS):
         return text
-    return strip_supplement_blocks(text, known_image_urls)
+    return strip_supplement_blocks(text, known_image_urls, reply_id)
 
 
 def strip_supplement_blocks(
-    text: str, known_image_urls: set[str] | frozenset[str] | None = None
+    text: str,
+    known_image_urls: set[str] | frozenset[str] | None = None,
+    reply_id: str = "",
 ) -> str:
-    """Remove only image summaries that are safely stored in ``image_records``.
+    """Remove generated image summaries and duplicate helper blocks.
 
-    Non-image rich summaries and all human text are preserved.  A ``[图片]``
+    Non-image rich summaries and all human text are preserved.  Preserved
+    helper blocks (voice transcripts and quoted-message bodies) are copied
+    verbatim, so generated-looking lines inside them are not treated as
+    top-level blocks.  A ``[图片]``
     segment is removed only when its direct ``资源链接：`` URL is present in
     ``known_image_urls``.  Image segments without a direct URL, or whose URL
-    is not known to be stored, are kept as a lossless fallback.
+    is not known to be stored, are kept as a lossless fallback.  The following
+    machine-generated blocks are removed without an image lookup:
+
+    - a ``[引用目标]`` ID line matching the saved ``reply_id``; unmatched
+      IDs stay inside the block, and the block is kept intact when
+      ``reply_id`` is empty or matches none of its IDs;
+    - a supplement segment that is only a known generated
+      ``[kind: 未提供可读内容]`` placeholder (for example
+      ``[poke: 未提供可读内容]``).
 
     Args:
         text: Raw message content assembled from ``Comp.Plain`` parts or from
             a stored ``chat_history.content`` value.
         known_image_urls: URLs confirmed to exist in ``image_records``.
+        reply_id: Reply target already saved on this message, if any.
 
     Returns:
         The cleaned text, or the original value when nothing was removed.
@@ -277,18 +367,52 @@ def strip_supplement_blocks(
     """
     if not isinstance(text, str) or not text:
         return text if isinstance(text, str) else ""
-    if not known_image_urls:
-        return text
-    if not any(marker in text for marker in SUPPLEMENT_BLOCK_MARKERS):
+    if not has_generated_blocks(text):
         return text
 
-    known = {key for url in known_image_urls if (key := image_url_match_key(url))}
+    known = {
+        key for url in (known_image_urls or ()) if (key := image_url_match_key(url))
+    }
+    saved_reply_id = str(reply_id or "").strip()
     lines = text.split("\n")
     output: list[str] = []
     removed = False
     i = 0
     while i < len(lines):
         marker = lines[i].strip()
+        if marker in PRESERVED_BLOCK_MARKERS:
+            end = i + 1
+            while (
+                end < len(lines)
+                and lines[end].strip() not in _PRESERVED_BLOCK_END_MARKERS
+            ):
+                end += 1
+            output.extend(lines[i:end])
+            i = end
+            continue
+        if marker == REPLY_TARGET_BLOCK_MARKER:
+            end = i + 1
+            while end < len(lines) and _REPLY_ID_LINE_RE.match(lines[end].strip()):
+                end += 1
+            if end > i + 1:
+                kept: list[str] = []
+                matched = False
+                for line in lines[i + 1 : end]:
+                    value = line.strip()[len("[回复消息ID:") : -1]
+                    if saved_reply_id and value == saved_reply_id:
+                        matched = True
+                    else:
+                        kept.append(line)
+                if matched:
+                    removed = True
+                    if kept:
+                        output.append(lines[i])
+                        output.extend(kept)
+                    i = end
+                    continue
+            output.append(lines[i])
+            i += 1
+            continue
         if marker not in SUPPLEMENT_BLOCK_MARKERS:
             output.append(lines[i])
             i += 1
@@ -299,9 +423,10 @@ def strip_supplement_blocks(
         i += 1
         has_content = False
         while i < len(lines) and lines[i].strip() not in _BLOCK_MARKERS:
-            if lines[i].strip() == "[图片]":
+            stripped = lines[i].strip()
+            if stripped == "[图片]":
                 end, url = _image_segment(lines, i)
-                if url and image_url_match_key(url) in known:
+                if url and known and image_url_match_key(url) in known:
                     removed = True
                     i = end
                     continue
@@ -309,8 +434,12 @@ def strip_supplement_blocks(
                 has_content = True
                 i = end
                 continue
+            if _GENERIC_PLACEHOLDER_RE.match(stripped):
+                removed = True
+                i += 1
+                continue
             output.append(lines[i])
-            if lines[i].strip():
+            if stripped:
                 has_content = True
             i += 1
         if not has_content:

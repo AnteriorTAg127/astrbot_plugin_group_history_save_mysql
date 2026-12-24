@@ -610,7 +610,7 @@ function bindStorageEvents() {
                 : "（全部时间）";
             const ok = await confirmDialog(
                 `预检显示${rangeText}可改写 ${confirmPreview.willUpdate} 条、可删除 ${confirmPreview.willDelete} 条。`
-                + "确定执行图片摘要清理吗？此操作不可恢复。"
+                + "确定执行补充块清理吗？此操作不可恢复。"
             );
             if (!ok) return;
 
