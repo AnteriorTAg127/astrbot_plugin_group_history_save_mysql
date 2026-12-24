@@ -45,37 +45,47 @@ REPLY_TARGET_BLOCK_MARKER = "[引用目标]"
 _BLOCK_MARKERS = (
     SUPPLEMENT_BLOCK_MARKERS + PRESERVED_BLOCK_MARKERS + (REPLY_TARGET_BLOCK_MARKER,)
 )
+# A preserved block may contain generated-looking lines (including
+# ``[引用目标]``) as part of its human/quoted content.  Only a following
+# supplement or preserved marker starts a new structural block; a bare reply
+# target line inside the preserved content must not end it.
+_PRESERVED_BLOCK_END_MARKERS = SUPPLEMENT_BLOCK_MARKERS + PRESERVED_BLOCK_MARKERS
 _GENERATED_BLOCK_MARKERS = SUPPLEMENT_BLOCK_MARKERS + (REPLY_TARGET_BLOCK_MARKER,)
 
 _REPLY_ID_LINE_RE = re.compile(r"^\[回复消息ID:-?\d+\]$")
 # angel_eye renders otherwise unreadable components such as poke events as
-# a single bracketed placeholder line.  Restrict the kind to known component
-# names so ordinary user text shaped like ``[foo：未提供可读内容]`` survives.
+# a single bracketed placeholder line.  The kind comes from
+# ``str(component.type).lower()``, so AstrBot's CamelCase ``ComponentType``
+# values become names without underscores (for example ``ButtonInteraction``
+# becomes ``buttoninteraction``).  Restrict the kind to known component names
+# so ordinary user text shaped like ``[foo：未提供可读内容]`` survives.
 _UNREADABLE_PLACEHOLDER_KINDS = frozenset(
     {
-        "action_row",
-        "ark",
-        "bface",
-        "bigface",
+        # Current AstrBot ComponentType values, lowercased by angel_eye.
+        "actionrow",
         "button",
-        "button_interaction",
-        "c2c",
+        "buttoninteraction",
         "contact",
         "dice",
-        "gift",
-        "honor",
-        "interactive_view",
+        "interactiveview",
         "location",
-        "mface",
         "music",
         "nodes",
         "poke",
-        "redbag",
         "rps",
         "shake",
         "share",
-        "ui_interaction",
+        "uiinteraction",
         "unknown",
+        # Legacy/OneBot segment names that can remain in stored history.
+        "ark",
+        "bface",
+        "bigface",
+        "c2c",
+        "gift",
+        "honor",
+        "mface",
+        "redbag",
         "view_context",
         "未知消息类型",
     }
@@ -329,7 +339,10 @@ def strip_supplement_blocks(
 ) -> str:
     """Remove generated image summaries and duplicate helper blocks.
 
-    Non-image rich summaries and all human text are preserved.  A ``[图片]``
+    Non-image rich summaries and all human text are preserved.  Preserved
+    helper blocks (voice transcripts and quoted-message bodies) are copied
+    verbatim, so generated-looking lines inside them are not treated as
+    top-level blocks.  A ``[图片]``
     segment is removed only when its direct ``资源链接：`` URL is present in
     ``known_image_urls``.  Image segments without a direct URL, or whose URL
     is not known to be stored, are kept as a lossless fallback.  The following
@@ -367,6 +380,16 @@ def strip_supplement_blocks(
     i = 0
     while i < len(lines):
         marker = lines[i].strip()
+        if marker in PRESERVED_BLOCK_MARKERS:
+            end = i + 1
+            while (
+                end < len(lines)
+                and lines[end].strip() not in _PRESERVED_BLOCK_END_MARKERS
+            ):
+                end += 1
+            output.extend(lines[i:end])
+            i = end
+            continue
         if marker == REPLY_TARGET_BLOCK_MARKER:
             end = i + 1
             while end < len(lines) and _REPLY_ID_LINE_RE.match(lines[end].strip()):

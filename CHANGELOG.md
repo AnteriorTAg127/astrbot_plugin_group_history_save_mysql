@@ -32,6 +32,13 @@
   `reply_id` 的 `chat_history` 记录，即使正文为空
 - **nodes 占位块纳入清理**：已知不可读占位类型补充 `nodes`，与 angel_eye 的兜底
   渲染格式保持一致
+- **占位类型名称与真实组件对齐**：`ButtonInteraction`、`ActionRow`、
+  `InteractiveView`、`UIInteraction` 等 AstrBot `ComponentType` 经 angel_eye
+  小写化后的名称（`buttoninteraction` 等）现在会被正确识别并清理
+- **保留块内部内容不再被清理**：`[语音转写（已成功识别）]` 与 `[引用消息正文]`
+  整块原样保留，其中的 `[引用目标]`/`[回复消息ID:...]` 行不会被误删
+- **纯 @ 消息保留关系数据**：实时保存与补库路径不再因无文本/图片/回复而丢弃
+  纯 @ 消息，`at_list` 会随空正文记录落库；解析失败诊断也计入回复与 @ 目标
 
 ## [0.8.1] - 2026-08-20
 

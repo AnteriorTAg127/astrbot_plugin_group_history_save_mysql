@@ -357,11 +357,44 @@ class StripTests(unittest.TestCase):
             only = f"[消息自带内容补充]\n{placeholder}"
             self.assertEqual(strip_supplement_blocks(only), "")
 
+    def test_removes_actual_component_type_placeholders(self):
+        # angel_eye lowercases AstrBot ComponentType values, so CamelCase
+        # names such as ButtonInteraction become buttoninteraction.
+        for kind in (
+            "actionrow",
+            "button",
+            "buttoninteraction",
+            "contact",
+            "dice",
+            "interactiveview",
+            "location",
+            "music",
+            "nodes",
+            "poke",
+            "rps",
+            "shake",
+            "share",
+            "uiinteraction",
+            "unknown",
+        ):
+            raw = f"hello\n[消息自带内容补充]\n[{kind}：未提供可读内容]"
+            self.assertEqual(strip_supplement_blocks(raw), "hello")
+            only = f"[消息自带内容补充]\n[{kind}：未提供可读内容]"
+            self.assertEqual(strip_supplement_blocks(only), "")
+
     def test_preserves_unknown_placeholder_like_user_text(self):
         raw = "hello\n[消息自带内容补充]\n[自定义：未提供可读内容]"
         self.assertEqual(strip_supplement_blocks(raw), raw)
         face = "hello\n[消息自带内容补充]\n[face：未提供可读内容]"
         self.assertEqual(strip_supplement_blocks(face), face)
+
+    def test_preserved_blocks_keep_nested_reply_targets(self):
+        for marker in (
+            "[语音转写（已成功识别）]",
+            "[引用消息正文]",
+        ):
+            raw = f"{marker}\n[引用目标]\n[回复消息ID:123]\nquoted text"
+            self.assertEqual(strip_supplement_blocks(raw, set(), "123"), raw)
 
     def test_removes_only_reply_id_lines_matching_saved_reply_id(self):
         raw = "hello\n[引用目标]\n[回复消息ID:1]\n[回复消息ID:-2]\nworld"
@@ -1065,6 +1098,39 @@ class PersistCleanupTests(unittest.IsolatedAsyncioTestCase):
         await saver.handle_group_message(_Event())
         self.assertEqual(mysql.chat_content, "")
         self.assertEqual(mysql.chat_kwargs[0]["reply_id"], "123")
+
+    async def test_handle_pure_at_does_not_return_early(self):
+        mysql = FakePersistMysql(image_ok=True)
+
+        class _Config:
+            async def is_group_enabled(self, group_id):
+                return True
+
+        class _MessageObj:
+            message_id = "m1"
+            raw_message = {}
+
+        class _Event:
+            message_obj = _MessageObj()
+            unified_msg_origin = "umo"
+
+            def get_group_id(self):
+                return "100"
+
+            def get_sender_id(self):
+                return "s1"
+
+            def get_sender_name(self):
+                return "name"
+
+            def get_messages(self):
+                return [SAVER.Comp.At(qq="123")]
+
+        saver = SAVER.MessageSaver(mysql, _Config())
+        saver.set_initialized()
+        await saver.handle_group_message(_Event())
+        self.assertEqual(mysql.chat_content, "")
+        self.assertEqual(mysql.chat_kwargs[0]["at_list"], "123")
 
     async def test_image_plus_reply_keeps_chat_row_and_reply_id(self):
         mysql = FakePersistMysql(image_ok=True)

@@ -146,7 +146,7 @@ class MessageSaver:
             at_list_str = ",".join(at_targets)
             reply_id = extract_reply_id(event)
 
-            if not text_parts and not image_urls and not reply_id:
+            if not text_parts and not image_urls and not reply_id and not at_list_str:
                 return
 
             if not self._initialized or group_id in self._backfill_groups:
@@ -279,7 +279,7 @@ class MessageSaver:
         # A reply-only message can become textless after its generated
         # [引用目标] block is removed.  Keep a chat row whenever reply_id
         # exists so the reply relation is not lost.
-        if cleaned_parts or reply_id:
+        if cleaned_parts or reply_id or at_list:
             content = "\n".join(cleaned_parts)
             msg_type = "mixed" if image_urls else "text"
             text_ok = await self.mysql_mgr.insert_chat_message(

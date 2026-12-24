@@ -77,7 +77,7 @@ def _raw_text_content(raw: dict) -> str:
 
 
 def _raw_has_extractable_content(raw: dict) -> bool:
-    """判断消息是否含可入库的文本或 http(s) 图片链接。
+    """判断消息是否含可入库的文本、图片链接、回复目标或有效 @ 目标。
 
     用于区分「正常跳过」与「真解析失败」：图片 URL 非 http（NapCat 等返回本地
     路径）、视频/表情/语音等无文本无 http 图片的消息是正常历史内容，不算失败；
@@ -102,6 +102,10 @@ def _raw_has_extractable_content(raw: dict) -> bool:
             file = data.get("file")
             if isinstance(file, str) and file.startswith(("http://", "https://")):
                 return True
+        if seg_type == "reply" and str(data.get("id") or ""):
+            return True
+        if seg_type == "at" and str(data.get("qq") or "").isdigit():
+            return True
     return False
 
 
@@ -618,14 +622,14 @@ class ReloadBackfill:
             parse_failed = 0
             for raw in raw_messages:
                 # 区分「正常跳过」（图片本地路径/视频/表情等无可提取内容）与
-                # 「真有文本或 http 图片但解析失败」
-                has_text_image = _raw_has_extractable_content(raw)
+                # 「真有文本、图片、回复目标或 @ 目标但解析失败」
+                has_extractable = _raw_has_extractable_content(raw)
                 try:
                     item = parse_onebot_raw_message(raw, group_id)
                 except Exception:
                     item = None
                 if item is None:
-                    if has_text_image:
+                    if has_extractable:
                         parse_failed += 1
                         logger.debug(
                             "[HistorySave] 重载自动补库：解析单条消息失败（群 %s），已跳过",
@@ -637,7 +641,7 @@ class ReloadBackfill:
                 parsed.append(item)
             if parse_failed > 0:
                 logger.warning(
-                    "[HistorySave] 重载自动补库：群 %s 有 %d 条含文本/图片的消息解析失败"
+                    "[HistorySave] 重载自动补库：群 %s 有 %d 条含文本/图片/回复/@ 的消息解析失败"
                     "被跳过，需核查协议端消息结构",
                     group_id,
                     parse_failed,
@@ -683,7 +687,7 @@ class ReloadBackfill:
                 text = item["text"]
                 image_urls = item["image_urls"]
                 reply_id = item["reply_id"]
-                if text or reply_id:
+                if text or reply_id or item["at_list"]:
                     text_ok = await self.mysql_mgr.insert_chat_message(
                         group_id=group_id,
                         sender_id=item["sender_id"],

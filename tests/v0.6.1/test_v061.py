@@ -910,7 +910,33 @@ class TestBackfillCore(unittest.TestCase):
         )  # 仅 m_ok 入流程（video/bad_time 均 None）
         self.assertEqual(result["inserted_text"], 1)
         self.assertIn(
-            "有 1 条含文本/图片的消息解析失败",
+            "有 1 条含文本/图片/回复/@ 的消息解析失败",
+            " | ".join(_STUB_LOGGER.records["warning"]),
+        )
+
+    @async_test
+    async def test_a05_reply_message_parse_failure_counted(self):
+        # 纯回复现在也是可入库内容，缺 time 等真解析失败应计入诊断统计
+        _STUB_LOGGER.clear()
+        window_start = datetime(2026, 8, 1, 12, 0)
+        bad_reply = {
+            "message_id": "m_bad_reply",
+            "message_seq": 1,
+            "sender": {"user_id": "u1", "nickname": "甲"},
+            "message": [{"type": "reply", "data": {"id": "123"}}],
+        }
+        client = _FakeClientAPI({}, latest=[bad_reply])
+        ctx = _FakeContext([_FakeInst(types.SimpleNamespace(api=client))])
+        mysql = _FakeMySQLMgr()
+        bf = ReloadBackfill(ctx, mysql, _FakeConfigMgr())
+
+        result = await bf._backfill_group(
+            "111", 1, window_start, DEFAULT_ROUND_CAP, DEFAULT_MAX_ROUNDS
+        )
+
+        self.assertEqual(result["pulled"], 0)
+        self.assertIn(
+            "有 1 条含文本/图片/回复/@ 的消息解析失败",
             " | ".join(_STUB_LOGGER.records["warning"]),
         )
 
@@ -1134,6 +1160,34 @@ class TestSummaryHistory(unittest.TestCase):
             ["https://example.com/a.png"],
         )
 
+    @async_test
+    async def test_a13_backfill_keeps_pure_at_row(self):
+        # 纯 @ 没有文本、图片或回复目标，但 at_list 也是需要保存的关系数据
+        window_start = datetime(2026, 8, 1, 12, 0)
+        at_only = {
+            "time": int(datetime(2026, 8, 1, 15, 0).timestamp()),
+            "message_id": "m_at",
+            "message_seq": 3,
+            "sender": {"user_id": "u1", "nickname": "甲"},
+            "message": [{"type": "at", "data": {"qq": "123"}}],
+        }
+        client = _FakeClientAPI({}, latest=[at_only])
+        ctx = _FakeContext([_FakeInst(types.SimpleNamespace(api=client))])
+        mysql = _FakeMySQLMgr()
+        bf = ReloadBackfill(ctx, mysql, _FakeConfigMgr())
+
+        result = await bf._backfill_group(
+            "111", 1, window_start, DEFAULT_ROUND_CAP, DEFAULT_MAX_ROUNDS
+        )
+
+        self.assertEqual(result["pulled"], 1)
+        self.assertEqual(result["inserted_text"], 1)
+        self.assertEqual(len(mysql.chat_calls), 1)
+        call = mysql.chat_calls[0]
+        self.assertEqual(call["content"], "")
+        self.assertEqual(call["at_list"], "123")
+        self.assertEqual(call["message_type"], "text")
+
 
 # ============================================================
 # 五、B 组：门控缓冲与去重 flush（core/saver.py）
@@ -1356,6 +1410,26 @@ class TestParsing(unittest.TestCase):
         self.assertEqual(item["text"], "")
         self.assertEqual(item["image_urls"], ["https://example.com/a.png"])
         self.assertEqual(item["reply_id"], "456")
+
+    def test_c04_pure_at_preserves_at_list(self):
+        raw = {
+            "time": 1700000000,
+            "message_id": "m_at",
+            "sender": {"user_id": 1, "nickname": "甲"},
+            "message": [{"type": "at", "data": {"qq": "123"}}],
+        }
+        item = parse_onebot_raw_message(raw, "111")
+        self.assertIsNotNone(item)
+        self.assertEqual(item["text"], "")
+        self.assertEqual(item["image_urls"], [])
+        self.assertEqual(item["at_list"], "123")
+        self.assertEqual(item["reply_id"], "")
+
+        all_at = {
+            **raw,
+            "message": [{"type": "at", "data": {"qq": "all"}}],
+        }
+        self.assertIsNone(parse_onebot_raw_message(all_at, "111"))
 
 
 class TestBackfillTrigger(unittest.TestCase):
