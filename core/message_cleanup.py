@@ -118,9 +118,11 @@ _IMAGE_METADATA_PREFIXES = (
 _IMAGE_METADATA_EXACT = ("[消息未提供可直接读取的网页资源地址]",)
 
 # angel_eye expands QQ JSON/XML cards into generated text blocks.  The main
-# chat table stores only original messages, so card blocks are removed even
-# though the original card payload is not kept here.  Invalid cards are
-# single-line blocks; valid cards carry the followed-by-content marker.
+# chat table stores only original messages, so card headers and confirmed
+# metadata fields are removed even though the original card payload is not
+# kept here.  Unlabelled lines are preserved: they may be following Markdown
+# content, and generated JSON/XML card values can also contain newlines, so
+# the two cases cannot be distinguished safely from stored text.
 _CARD_VALID_HEADERS = (
     "[JSON卡片：以下为消息自带内容]",
     "[XML卡片：以下为消息自带内容]",
@@ -284,10 +286,10 @@ def _card_segment(lines: list[str], start: int) -> int:
 
     JSON/XML card values may contain newlines and angel_eye may append a
     ``[内容较长，余下部分未展开]`` marker inside the card.  Only metadata
-    lines and a continuation immediately followed by another metadata line
-    are treated as card content.  Other unlabelled text is left for the
-    caller so a Markdown segment following a card is never swallowed.
-    Invalid cards are single-line blocks.
+    lines are treated as part of the card; the first unlabelled line ends the
+    segment and is left for the caller.  A later label-looking line is also
+    left untouched because it may be ordinary Markdown text.  Invalid cards
+    are single-line blocks.
     """
     header = lines[start].strip()
     if header not in _CARD_VALID_HEADERS:
@@ -304,19 +306,8 @@ def _card_segment(lines: list[str], start: int) -> int:
         if line.startswith(_CARD_METADATA_PREFIXES):
             end += 1
             continue
-        if _next_nonempty_line(lines, end + 1).startswith(_CARD_METADATA_PREFIXES):
-            end += 1
-            continue
         break
     return end
-
-
-def _next_nonempty_line(lines: list[str], start: int) -> str:
-    for line in lines[start:]:
-        value = line.strip()
-        if value:
-            return value
-    return ""
 
 
 def _is_card_end_marker(line: str) -> bool:
@@ -457,7 +448,9 @@ def strip_supplement_blocks(
     - a supplement segment that is only a known generated
       ``[kind: 未提供可读内容]`` placeholder (for example
       ``[poke: 未提供可读内容]``).
-    - a generated JSON/XML card header and its confirmed metadata fields.
+    - a generated JSON/XML card header and its confirmed metadata fields;
+      unlabelled lines after the card are kept because they may be following
+      Markdown content or a multiline card value.
 
     Args:
         text: Raw message content assembled from ``Comp.Plain`` parts or from

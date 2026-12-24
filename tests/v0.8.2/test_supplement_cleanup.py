@@ -495,7 +495,7 @@ class StripTests(unittest.TestCase):
             strip_supplement_blocks(raw, {"https://example.com/a.png"}), "hello"
         )
 
-    def test_removes_multiline_and_truncated_card_segments(self):
+    def test_card_cleanup_keeps_unlabelled_lines(self):
         raw = (
             "hello\n"
             "[消息自带内容补充]\n"
@@ -512,6 +512,8 @@ class StripTests(unittest.TestCase):
             strip_supplement_blocks(raw),
             "hello\n"
             "[消息自带内容补充]\n"
+            "line2\n"
+            "文字：desc\n"
             "[合并转发：以下为转发内容]\n"
             "[转发条目1]\n"
             "文件：report.pdf",
@@ -643,6 +645,34 @@ class StripTests(unittest.TestCase):
             "文件：report.pdf",
         )
 
+    def test_card_stops_before_unlabelled_line_even_with_later_label(self):
+        raw = (
+            "hello\n"
+            "[消息自带内容补充]\n"
+            "[JSON卡片：以下为消息自带内容]\n"
+            "标题：card\n"
+            "md line\n"
+            "标题：后续不是卡片"
+        )
+        self.assertEqual(
+            strip_supplement_blocks(raw),
+            "hello\n[消息自带内容补充]\nmd line\n标题：后续不是卡片",
+        )
+
+        raw = (
+            "hello\n"
+            "[消息自带内容补充]\n"
+            "[JSON卡片：以下为消息自带内容]\n"
+            "标题：card\n"
+            "md line\n"
+            "\n"
+            "标题：后续不是卡片"
+        )
+        self.assertEqual(
+            strip_supplement_blocks(raw),
+            "hello\n[消息自带内容补充]\nmd line\n\n标题：后续不是卡片",
+        )
+
         raw_end = (
             "hello\n"
             "[消息自带内容补充]\n"
@@ -678,7 +708,7 @@ class StripTests(unittest.TestCase):
             "文件：report.pdf",
         )
 
-    def test_removes_json_invalid_and_xml_card_segments(self):
+    def test_removes_invalid_cards_and_xml_card_headers(self):
         for header in (
             "[JSON卡片：原文格式无效或过长]",
             "[XML卡片：原文格式无效或过长]",
@@ -702,6 +732,8 @@ class StripTests(unittest.TestCase):
             strip_supplement_blocks(raw),
             "hello\n"
             "[消息自带内容补充]\n"
+            "标题内容\n"
+            "链接：https://example.com/card\n"
             "[合并转发：以下为转发内容]\n"
             "[转发条目1]\n"
             "文件：report.pdf",
