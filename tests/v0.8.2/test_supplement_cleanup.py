@@ -532,6 +532,8 @@ class StripTests(unittest.TestCase):
             strip_supplement_blocks(raw_xml),
             "hello\n"
             "[消息自带内容补充]\n"
+            "标题内容\n"
+            "line2\n"
             "[合并转发：以下为转发内容]\n"
             "[转发条目1]\n"
             "文件：report.pdf",
@@ -541,7 +543,7 @@ class StripTests(unittest.TestCase):
             clean_live_plain_text(
                 "[消息自带内容补充]\n[JSON卡片：以下为消息自带内容]\n标题：line1\nline2"
             ),
-            "",
+            "[消息自带内容补充]\nline2",
         )
 
     def test_removes_bare_card_blocks_outside_supplement(self):
@@ -556,7 +558,7 @@ class StripTests(unittest.TestCase):
         )
         self.assertEqual(
             strip_supplement_blocks(raw, reply_id="123"),
-            "hello",
+            "hello\nline2",
         )
 
     def test_card_does_not_consume_following_markdown_segment(self):
@@ -604,6 +606,76 @@ class StripTests(unittest.TestCase):
         self.assertEqual(
             strip_supplement_blocks(raw),
             "hello\n这是普通用户文本",
+        )
+
+        raw = (
+            "hello\n"
+            "[消息自带内容补充]\n"
+            "[JSON卡片：以下为消息自带内容]\n"
+            "标题：card\n"
+            "这是普通用户文本"
+        )
+        self.assertEqual(
+            strip_supplement_blocks(raw),
+            "hello\n[消息自带内容补充]\n这是普通用户文本",
+        )
+
+    def test_card_does_not_consume_multiline_markdown_without_boundary(self):
+        raw = (
+            "hello\n"
+            "[消息自带内容补充]\n"
+            "[JSON卡片：以下为消息自带内容]\n"
+            "标题：card\n"
+            "md line 1\n"
+            "md line 2\n"
+            "[合并转发：以下为转发内容]\n"
+            "[转发条目1]\n"
+            "文件：report.pdf"
+        )
+        self.assertEqual(
+            strip_supplement_blocks(raw),
+            "hello\n"
+            "[消息自带内容补充]\n"
+            "md line 1\n"
+            "md line 2\n"
+            "[合并转发：以下为转发内容]\n"
+            "[转发条目1]\n"
+            "文件：report.pdf",
+        )
+
+        raw_end = (
+            "hello\n"
+            "[消息自带内容补充]\n"
+            "[JSON卡片：以下为消息自带内容]\n"
+            "标题：card\n"
+            "md line 1\n"
+            "md line 2"
+        )
+        self.assertEqual(
+            strip_supplement_blocks(raw_end),
+            "hello\n[消息自带内容补充]\nmd line 1\nmd line 2",
+        )
+
+    def test_xml_card_does_not_consume_following_markdown(self):
+        raw = (
+            "hello\n"
+            "[消息自带内容补充]\n"
+            "[XML卡片：以下为消息自带内容]\n"
+            "标题内容\n"
+            "line2\n"
+            "[合并转发：以下为转发内容]\n"
+            "[转发条目1]\n"
+            "文件：report.pdf"
+        )
+        self.assertEqual(
+            strip_supplement_blocks(raw),
+            "hello\n"
+            "[消息自带内容补充]\n"
+            "标题内容\n"
+            "line2\n"
+            "[合并转发：以下为转发内容]\n"
+            "[转发条目1]\n"
+            "文件：report.pdf",
         )
 
     def test_removes_json_invalid_and_xml_card_segments(self):
