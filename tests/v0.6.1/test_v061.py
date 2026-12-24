@@ -1069,6 +1069,71 @@ class TestSummaryHistory(unittest.TestCase):
         self.assertEqual([c.get("message_seq") for c in client.calls], [None, 2001])
         self.assertEqual(len(result), 1100)
 
+    @async_test
+    async def test_a11_backfill_keeps_pure_reply_row(self):
+        # 纯回复没有文本和图片，补库也必须写入带 reply_id 的空正文记录
+        window_start = datetime(2026, 8, 1, 12, 0)
+        reply_only = {
+            "time": int(datetime(2026, 8, 1, 13, 0).timestamp()),
+            "message_id": "m_reply",
+            "message_seq": 1,
+            "sender": {"user_id": "u1", "nickname": "甲"},
+            "message": [{"type": "reply", "data": {"id": "123"}}],
+        }
+        client = _FakeClientAPI({}, latest=[reply_only])
+        ctx = _FakeContext([_FakeInst(types.SimpleNamespace(api=client))])
+        mysql = _FakeMySQLMgr()
+        bf = ReloadBackfill(ctx, mysql, _FakeConfigMgr())
+
+        result = await bf._backfill_group(
+            "111", 1, window_start, DEFAULT_ROUND_CAP, DEFAULT_MAX_ROUNDS
+        )
+
+        self.assertEqual(result["pulled"], 1)
+        self.assertEqual(result["inserted_text"], 1)
+        self.assertEqual(len(mysql.chat_calls), 1)
+        call = mysql.chat_calls[0]
+        self.assertEqual(call["content"], "")
+        self.assertEqual(call["reply_id"], "123")
+        self.assertEqual(call["message_type"], "text")
+        self.assertEqual(call["message_id"], "m_reply")
+
+    @async_test
+    async def test_a12_backfill_image_reply_keeps_chat_row(self):
+        # 图片+回复不能只写 image_records，chat_history 也要保留 reply_id
+        window_start = datetime(2026, 8, 1, 12, 0)
+        image_reply = {
+            "time": int(datetime(2026, 8, 1, 14, 0).timestamp()),
+            "message_id": "m_image_reply",
+            "message_seq": 2,
+            "sender": {"user_id": "u1", "nickname": "甲"},
+            "message": [
+                {"type": "reply", "data": {"id": "456"}},
+                {"type": "image", "data": {"url": "https://example.com/a.png"}},
+            ],
+        }
+        client = _FakeClientAPI({}, latest=[image_reply])
+        ctx = _FakeContext([_FakeInst(types.SimpleNamespace(api=client))])
+        mysql = _FakeMySQLMgr()
+        bf = ReloadBackfill(ctx, mysql, _FakeConfigMgr())
+
+        result = await bf._backfill_group(
+            "111", 2, window_start, DEFAULT_ROUND_CAP, DEFAULT_MAX_ROUNDS
+        )
+
+        self.assertEqual(result["pulled"], 1)
+        self.assertEqual(result["inserted_text"], 1)
+        self.assertEqual(result["inserted_images"], 1)
+        self.assertEqual(len(mysql.chat_calls), 1)
+        call = mysql.chat_calls[0]
+        self.assertEqual(call["content"], "")
+        self.assertEqual(call["reply_id"], "456")
+        self.assertEqual(call["message_type"], "mixed")
+        self.assertEqual(
+            [c["image_url"] for c in mysql.img_calls],
+            ["https://example.com/a.png"],
+        )
+
 
 # ============================================================
 # 五、B 组：门控缓冲与去重 flush（core/saver.py）
@@ -1263,6 +1328,34 @@ class TestParsing(unittest.TestCase):
         item = parse_onebot_raw_message(raw, "111")
         self.assertIsNotNone(item)
         self.assertEqual(item["timestamp"], datetime.fromtimestamp(1700000000))
+
+    def test_c03_reply_only_and_image_reply_preserve_reply_id(self):
+        reply_only = {
+            "time": 1700000000,
+            "message_id": "m_reply",
+            "sender": {"user_id": 1, "nickname": "甲"},
+            "message": [{"type": "reply", "data": {"id": "123"}}],
+        }
+        item = parse_onebot_raw_message(reply_only, "111")
+        self.assertIsNotNone(item)
+        self.assertEqual(item["text"], "")
+        self.assertEqual(item["image_urls"], [])
+        self.assertEqual(item["reply_id"], "123")
+
+        image_reply = {
+            "time": 1700000000,
+            "message_id": "m_image_reply",
+            "sender": {"user_id": 1, "nickname": "甲"},
+            "message": [
+                {"type": "reply", "data": {"id": "456"}},
+                {"type": "image", "data": {"url": "https://example.com/a.png"}},
+            ],
+        }
+        item = parse_onebot_raw_message(image_reply, "111")
+        self.assertIsNotNone(item)
+        self.assertEqual(item["text"], "")
+        self.assertEqual(item["image_urls"], ["https://example.com/a.png"])
+        self.assertEqual(item["reply_id"], "456")
 
 
 class TestBackfillTrigger(unittest.TestCase):

@@ -68,6 +68,7 @@ _UNREADABLE_PLACEHOLDER_KINDS = frozenset(
         "location",
         "mface",
         "music",
+        "nodes",
         "poke",
         "redbag",
         "rps",

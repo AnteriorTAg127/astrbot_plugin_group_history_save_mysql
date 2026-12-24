@@ -349,6 +349,7 @@ class StripTests(unittest.TestCase):
             "[poke: 未提供可读内容]",
             "[poke：未提供可读内容]",
             "[dice: 未提供可读内容]",
+            "[nodes: 未提供可读内容]",
             "[未知消息类型：未提供可读内容]",
         ):
             raw = f"hello\n[消息自带内容补充]\n{placeholder}"

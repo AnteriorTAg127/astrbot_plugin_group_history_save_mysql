@@ -121,7 +121,7 @@ def parse_onebot_raw_message(raw: dict, group_id: str) -> dict | None:
     Returns:
         dict | None: 含 timestamp(datetime)/sender_id(str)/sender_name(str)/
         text(str)/image_urls(list[str])/message_id(str)/at_list(str)/reply_id(str)；
-        无文本且无图片 URL、或结构异常返回 None（记 debug 日志，不抛异常）。
+        无文本、无图片 URL 且无 reply_id、或结构异常返回 None（记 debug 日志，不抛异常）。
     """
     try:
         message_id = str(raw.get("message_id") or "")
@@ -183,7 +183,7 @@ def parse_onebot_raw_message(raw: dict, group_id: str) -> dict | None:
 
         text = "\n".join(text_parts)
         at_list = ",".join(at_targets)
-        if not text and not image_urls:
+        if not text and not image_urls and not reply_id:
             return None
         return {
             "timestamp": timestamp,
