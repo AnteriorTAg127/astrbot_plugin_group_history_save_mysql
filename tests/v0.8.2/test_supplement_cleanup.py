@@ -559,6 +559,53 @@ class StripTests(unittest.TestCase):
             "hello",
         )
 
+    def test_card_does_not_consume_following_markdown_segment(self):
+        raw = (
+            "hello\n"
+            "[消息自带内容补充]\n"
+            "[JSON卡片：以下为消息自带内容]\n"
+            "标题：card\n"
+            "用户文本（Markdown段落）\n"
+            "[合并转发：以下为转发内容]\n"
+            "[转发条目1]\n"
+            "文件：report.pdf"
+        )
+        self.assertEqual(
+            strip_supplement_blocks(raw),
+            "hello\n"
+            "[消息自带内容补充]\n"
+            "用户文本（Markdown段落）\n"
+            "[合并转发：以下为转发内容]\n"
+            "[转发条目1]\n"
+            "文件：report.pdf",
+        )
+
+    def test_card_does_not_consume_generic_rich_block(self):
+        raw = (
+            "hello\n"
+            "[消息自带内容补充]\n"
+            "[JSON卡片：以下为消息自带内容]\n"
+            "标题：card\n"
+            "[share]\n"
+            "标题：分享\n"
+            "资源链接：https://example.com"
+        )
+        self.assertEqual(
+            strip_supplement_blocks(raw),
+            "hello\n"
+            "[消息自带内容补充]\n"
+            "[share]\n"
+            "标题：分享\n"
+            "资源链接：https://example.com",
+        )
+
+    def test_card_does_not_consume_trailing_user_text(self):
+        raw = "hello\n[JSON卡片：以下为消息自带内容]\n标题：card\n这是普通用户文本"
+        self.assertEqual(
+            strip_supplement_blocks(raw),
+            "hello\n这是普通用户文本",
+        )
+
     def test_removes_json_invalid_and_xml_card_segments(self):
         for header in (
             "[JSON卡片：原文格式无效或过长]",

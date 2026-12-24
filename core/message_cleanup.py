@@ -125,6 +125,19 @@ _CARD_VALID_HEADERS = (
     "[JSON卡片：以下为消息自带内容]",
     "[XML卡片：以下为消息自带内容]",
 )
+_CARD_METADATA_PREFIXES = (
+    "应用：",
+    "提示：",
+    "标题：",
+    "文字：",
+    "来源：",
+    "类别：",
+    "链接：",
+    "预览图：",
+)
+_CARD_TRUNCATED_MARKER = "[内容较长，余下部分未展开]"
+_CARD_FALLBACK_MARKERS = ("[卡片未提供可读文字或网页资源]",)
+_GENERIC_RICH_HEADER_RE = re.compile(r"^\[[a-z][a-z0-9_:-]{0,39}\]$")
 
 # angel_eye removes these query parameters from URLs it renders into a
 # message summary.  Stored ``image_records`` values keep the original URL,
@@ -266,7 +279,7 @@ def _image_segment(lines: list[str], start: int) -> tuple[int, str]:
     return end, url
 
 
-def _card_segment(lines: list[str], start: int) -> int:
+def _card_segment(lines: list[str], start: int, *, in_supplement: bool = False) -> int:
     """Return the exclusive end of a JSON/XML card summary segment.
 
     JSON/XML card values may contain newlines and angel_eye may append a
@@ -280,6 +293,35 @@ def _card_segment(lines: list[str], start: int) -> int:
         return start + 1
 
     end = start + 1
+    if header == "[JSON卡片：以下为消息自带内容]":
+        saw_metadata = False
+        while end < len(lines):
+            line = lines[end].strip()
+            if _is_card_end_marker(line):
+                break
+            if line in _CARD_FALLBACK_MARKERS or line == _CARD_TRUNCATED_MARKER:
+                end += 1
+                continue
+            if line.startswith(_CARD_METADATA_PREFIXES):
+                saw_metadata = True
+                end += 1
+                continue
+            if saw_metadata and _card_has_later_label(lines, end + 1):
+                end += 1
+                continue
+            if saw_metadata and _card_followed_by_block_marker(lines, end + 1):
+                end += 1
+                continue
+            if (
+                in_supplement
+                and saw_metadata
+                and not _card_followed_by_rich_segment(lines, end + 1)
+            ):
+                end += 1
+                continue
+            break
+        return end
+
     while end < len(lines):
         line = lines[end].strip()
         if _is_card_end_marker(line):
@@ -288,11 +330,40 @@ def _card_segment(lines: list[str], start: int) -> int:
     return end
 
 
+def _card_has_later_label(lines: list[str], start: int) -> bool:
+    """Return whether another card field starts before the next segment."""
+    for line in lines[start:]:
+        value = line.strip()
+        if _is_card_end_marker(value):
+            return False
+        if value.startswith(_CARD_METADATA_PREFIXES):
+            return True
+    return False
+
+
+def _next_nonempty_line(lines: list[str], start: int) -> str:
+    for line in lines[start:]:
+        value = line.strip()
+        if value:
+            return value
+    return ""
+
+
+def _card_followed_by_block_marker(lines: list[str], start: int) -> bool:
+    return _next_nonempty_line(lines, start) in _BLOCK_MARKERS
+
+
+def _card_followed_by_rich_segment(lines: list[str], start: int) -> bool:
+    return _is_card_end_marker(_next_nonempty_line(lines, start))
+
+
 def _is_card_end_marker(line: str) -> bool:
     """Return whether a line starts the next generated segment after a card."""
     if line in _BLOCK_MARKERS or line in _CARD_VALID_HEADERS:
         return True
     if line.startswith(_CARD_BLOCK_PREFIXES):
+        return True
+    if _GENERIC_RICH_HEADER_RE.match(line):
         return True
     if line in (
         "[图片]",
@@ -509,7 +580,7 @@ def strip_supplement_blocks(
                 continue
             if stripped.startswith(_CARD_BLOCK_PREFIXES):
                 removed = True
-                i = _card_segment(lines, i)
+                i = _card_segment(lines, i, in_supplement=True)
                 continue
             if _GENERIC_PLACEHOLDER_RE.match(stripped):
                 removed = True
