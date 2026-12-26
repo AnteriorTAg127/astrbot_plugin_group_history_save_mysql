@@ -192,6 +192,10 @@ class ProfileService:
             output_mode = await self._output_mode()
             chain = await self._formatter.render(result, output_mode)
             await event.send(chain)
+            # v4.30.5 管线仅在 event._has_send_oper 为真时阻止指令文本流入 LLM；
+            # 显式 stop_event() 保证即使平台 send() 未标记该标志也不会重复发送。
+            if hasattr(event, "stop_event"):
+                event.stop_event()
         except Exception:
             # 最外层兜底：任何异常不得冒泡到 main.py handler 之外
             logger.error("[Profile] 人物分析指令处理异常", exc_info=True)
@@ -612,10 +616,14 @@ class ProfileService:
         """发送提示性消息：plain_result + await send（绝不 yield）。
 
         ``MessageEventResult`` 是 ``MessageChain`` 子类，可直接传给 ``event.send``。
+        发送后显式 ``stop_event()`` 以兼容 v4.30.5 管线
+        （``process_stage/stage.py`` 仅检查 ``event._has_send_oper``）。
         发送失败仅 warning，避免错误分支二次崩溃。
         """
         try:
             await event.send(event.plain_result(text))
+            if hasattr(event, "stop_event"):
+                event.stop_event()
         except Exception:
             logger.warning("[Profile] 发送提示消息失败: %s", text, exc_info=True)
 
