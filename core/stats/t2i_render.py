@@ -21,7 +21,7 @@
    模板只做展示；全程防御式取值，绝不抛异常；
 4. ``_render_two_rounds``：两轮渲染——R1 PNG（超时 T）、R2 JPEG q80
    （超时 2T），T = ``summary_t2i_timeout`` 秒（5–300，非法回退 30）；
-   对 ``context.html_render(..., return_url=False)`` 的返回值做魔数校验
+   对注入的 Star 实例 ``html_render(..., return_url=False)`` 的返回值做魔数校验
    （PNG ``89 50 4E 47`` / JPEG ``FF D8``），防止把 T2I 服务返回的错误
    HTML 页面当成图片；bytes 落临时文件返回路径、本地路径直接透传、
    http(s) URL 原样返回（兼容直接返 URL 的部署形态）。
@@ -30,9 +30,11 @@
 缺失、两轮渲染全失败）均返回 None，指令侧由模块 M 降级纯文本摘要、推送
 侧由模块 G 记日志跳过该群。日志统一 ``[Stats]`` 前缀。
 
-构造注入的 ``context`` 为鸭子类型约定：需暴露与 ``Star.html_render`` 同
-签名的 ``html_render(tmpl, data, return_url=True, options=None)``（生产
-链路由模块 G/M 注入插件 Star 实例，离线冒烟注入同签名 fake）。
+构造注入的 ``star`` 为插件 Star 实例（v4.30.5 中 ``Star.html_render`` 定义于
+``astrbot/core/star/base.py``，签名为
+``html_render(tmpl, data, return_url=True, options=None, umo=None)``）；
+离线冒烟注入同签名的鸭子类型 fake 即可。注意 ``Context`` 本身不提供
+``html_render``，渲染器实例属性沿用历史命名 ``self.context``。
 """
 
 from __future__ import annotations
@@ -258,16 +260,23 @@ class StatsT2IRenderer:
     """自研 T2I 数据分析报告模板渲染器（指令图片卡 / 定时推送共用）。
 
     Attributes:
-        context: 鸭子类型注入——需暴露 ``Star.html_render`` 同签名的
-            ``html_render(tmpl, data, return_url=True, options=None)``。
-            生产链路由模块 G/M 注入插件 Star 实例；离线冒烟注入同签名 fake。
+        context: 历史属性名，实际持有 v4.30.5 插件 ``Star`` 实例（经
+            ``Star.html_render`` 调用 ``context.html_renderer``），或离线冒烟
+            测试中同签名的鸭子类型 fake；并非 ``Context`` 实例。
         config_mgr: ``db_config.ConfigManager`` 实例。渲染基础设施配置与
             消息总结**共用**（PRD 2.1 F2），经 ``get_summary_setting_typed``
             读取 5 项 ``summary_t2i_*`` 配置，不新增 stats_t2i_ 键。
     """
 
-    def __init__(self, context, config_mgr) -> None:
-        self.context = context
+    def __init__(self, star, config_mgr) -> None:
+        """绑定 Star 实例与配置管理器。
+
+        Args:
+            star: 插件 ``Star`` 实例；须提供 ``html_render`` 方法（离线测试可传
+                同签名的鸭子类型 fake）。
+            config_mgr: ``db_config.ConfigManager`` 实例。
+        """
+        self.context = star
         self.config_mgr = config_mgr
         # 模板缓存：(mtime, 内容)；mtime 未变则复用，变则重读
         self._tmpl_cache: tuple[float, str] | None = None
