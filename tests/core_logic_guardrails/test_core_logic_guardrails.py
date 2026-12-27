@@ -1,10 +1,12 @@
-"""Regression tests for H1 backfill gating and H2 dedup/schema safeguards."""
+"""Regression tests for core logic guardrails (gating, dedup, timestamps, push)."""
 
 import asyncio
+import importlib
 import importlib.util
 import logging
 import sys
 import types
+from datetime import datetime
 from pathlib import Path
 from unittest.mock import patch
 
@@ -28,6 +30,7 @@ def _install_astrbot_stubs():
     api.message_components = components
     events = types.ModuleType("astrbot.api.event")
     events.AstrMessageEvent = type("AstrMessageEvent", (), {})
+    events.MessageChain = type("MessageChain", (), {})
     astrbot.api = api
 
     db_pkg = types.ModuleType("core.db_mysql")
@@ -35,14 +38,39 @@ def _install_astrbot_stubs():
     base = types.ModuleType("core.db_mysql.base")
     base.DDL_TIMEOUT_SECONDS = 300.0
     base.QUERY_TIMEOUT_SECONDS = 30.0
+    core_pkg = types.ModuleType("core")
+    core_pkg.__path__ = [str(ROOT / "core")]
+    core_pkg.db_mysql = db_pkg
+    stats_pkg = types.ModuleType("core.stats")
+    stats_pkg.__path__ = [str(ROOT / "core" / "stats")]
+    core_pkg.stats = stats_pkg
+    stats_models = types.ModuleType("core.stats.models")
+    stats_models.StatsTimeRange = lambda **kwargs: types.SimpleNamespace(**kwargs)
+    stats_models.StatsQuery = type("StatsQuery", (), {})
+    stats_models.StatsData = type("StatsData", (), {})
+    stats_models.GroupRankItem = type("GroupRankItem", (), {})
+    stats_models.MemberStats = type("MemberStats", (), {})
+    stats_models.SenderRankItem = type("SenderRankItem", (), {})
+    stats_pkg.models = stats_models
+    stats_pkg.renderer = types.ModuleType("core.stats.renderer")
+    stats_pkg.repository = types.ModuleType("core.stats.repository")
+    stats_pkg.snapshot = types.ModuleType("core.stats.snapshot")
+    stats_pkg.repository.StatsRepository = type("StatsRepository", (), {})
+    stats_pkg.renderer.StatsT2IRenderer = type("StatsT2IRenderer", (), {})
 
     return {
+        "core": core_pkg,
         "astrbot": astrbot,
         "astrbot.api": api,
         "astrbot.api.message_components": components,
         "astrbot.api.event": events,
         "core.db_mysql": db_pkg,
         "core.db_mysql.base": base,
+        "core.stats": stats_pkg,
+        "core.stats.models": stats_models,
+        "core.stats.renderer": stats_pkg.renderer,
+        "core.stats.repository": stats_pkg.repository,
+        "core.stats.snapshot": stats_pkg.snapshot,
     }
 
 
@@ -66,6 +94,8 @@ CHAT_HISTORY = _load_module(
     "core.db_mysql.chat_history", "db_mysql/chat_history.py", _STUBS
 )
 IMAGES = _load_module("core.db_mysql.images", "db_mysql/images.py", _STUBS)
+STATS_SERVICE = _load_module("core.stats.service", "stats/service.py", _STUBS)
+STATS_SCHEDULER = _load_module("core.stats.scheduler", "stats/scheduler.py", _STUBS)
 
 
 class _FakeEvent:
@@ -402,3 +432,161 @@ def test_flush_backfill_dedup_skips_existing_and_writes_remaining():
     assert flushed == 1
     assert inserted == ["mid-fresh"]
     assert len(saver._pending_records) == 0
+
+
+def test_live_image_insert_uses_message_timestamp():
+    """Live image rows must use the message arrival timestamp, not insert time."""
+    arrived_at = datetime(2026, 3, 1, 8, 30, 0)
+    saver = SAVER.MessageSaver(mysql_mgr=None, config_mgr=None)
+    saver.set_initialized()
+    seen = []
+
+    async def insert_image(**kwargs):
+        seen.append(kwargs)
+        return True
+
+    async def insert_chat(**kwargs):
+        return True
+
+    saver.mysql_mgr = types.SimpleNamespace(
+        insert_image_record=insert_image, insert_chat_message=insert_chat
+    )
+    ok = asyncio.run(
+        saver._persist_message(
+            "12345",
+            "999",
+            "tester",
+            ["[图片]"],
+            ["https://example.test/live.png"],
+            "mid-live",
+            timestamp=arrived_at,
+            rebuffer_on_fail=False,
+        )
+    )
+    assert ok is True
+    assert len(seen) == 1
+    assert seen[0]["timestamp"] == arrived_at
+
+
+async def _fake_raise(kind, now):
+    raise RuntimeError("unexpected boom")
+
+
+def test_push_report_propagates_unexpected_exception():
+    svc = STATS_SERVICE.StatsService.__new__(STATS_SERVICE.StatsService)
+    svc._push_report = _fake_raise
+    try:
+        asyncio.run(svc.push_report("daily"))
+    except RuntimeError as exc:
+        assert "unexpected boom" in str(exc)
+    else:
+        raise AssertionError("push_report must propagate unexpected exceptions")
+
+
+def test_push_report_all_groups_fail_raises_stats_push_error():
+    svc = STATS_SERVICE.StatsService.__new__(STATS_SERVICE.StatsService)
+
+    async def resolve():
+        return [{"group_id": "101", "enabled": True}]
+
+    async def int_setting(key, default):
+        return default
+
+    svc.resolve_push_groups = resolve
+    svc._int_setting = int_setting
+    svc._clamp_top_n = lambda value: value
+    svc._push_one_group = _fake_raise
+    try:
+        asyncio.run(svc.push_report("daily"))
+    except STATS_SERVICE.StatsPushError as exc:
+        assert "全部失败" in str(exc)
+    else:
+        raise AssertionError("push_report must raise StatsPushError when all groups fail")
+
+
+def test_push_report_partial_failure_does_not_raise():
+    svc = STATS_SERVICE.StatsService.__new__(STATS_SERVICE.StatsService)
+
+    async def resolve():
+        return [
+            {"group_id": "101", "enabled": True},
+            {"group_id": "102", "enabled": True},
+        ]
+
+    async def int_setting(key, default):
+        return default
+
+    svc.resolve_push_groups = resolve
+    svc._int_setting = int_setting
+    svc._clamp_top_n = lambda value: value
+    results = []
+
+    async def push_one(kind, gid, time_range, top_n):
+        results.append(gid)
+        return gid == "102"
+
+    svc._push_one_group = push_one
+    orig_sleep = STATS_SERVICE.asyncio.sleep
+    with patch.object(
+        STATS_SERVICE.asyncio, "sleep", side_effect=lambda _: orig_sleep(0)
+    ):
+        asyncio.run(svc.push_report("daily"))
+    assert results == ["101", "102"]
+    # The patched sleep coroutine between groups was never awaited by the fake;
+    # close it explicitly so no RuntimeWarning leaks into other tests.
+
+
+def test_push_report_resolve_groups_failure_raises():
+    svc = STATS_SERVICE.StatsService.__new__(STATS_SERVICE.StatsService)
+
+    async def fail_resolve():
+        raise RuntimeError("db unavailable")
+
+    svc.resolve_push_groups = fail_resolve
+    try:
+        asyncio.run(svc.push_report("daily"))
+    except STATS_SERVICE.StatsPushError as exc:
+        assert "读取群推送开关失败" in str(exc)
+    else:
+        raise AssertionError("push_report must raise StatsPushError on resolve failure")
+
+
+def test_scheduler_push_backoff_no_stamp_on_report_failure():
+    """push_report failure must not stamp dedup and must trigger backoff sleep."""
+    sched = STATS_SCHEDULER.StatsScheduler.__new__(STATS_SCHEDULER.StatsScheduler)
+    sched.service = types.SimpleNamespace(push_report=_fake_raise)
+    sched.config_mgr = None
+    sched._push_last_fired = {}
+    sched._push_fail_count = 0
+    sched._now_fn = lambda: datetime(2026, 8, 4, 21, 0)
+    sched.PUSH_CHECK_INTERVAL = 0
+    settings = types.SimpleNamespace(
+        stats_daily_push=True,
+        stats_daily_push_time="21:00",
+        stats_weekly_push=False,
+        stats_weekly_push_time="09:00",
+        stats_weekly_push_day="monday",
+    )
+
+    async def read_settings():
+        return settings
+
+    sched._read_push_settings = read_settings
+    sleeps = []
+
+    orig_sleep = STATS_SCHEDULER.asyncio.sleep
+
+    async def patched_sleep(seconds):
+        sleeps.append(seconds)
+        if seconds == 60:
+            raise RuntimeError("stop loop")
+        await orig_sleep(0)
+
+    with patch.object(STATS_SCHEDULER.asyncio, "sleep", side_effect=patched_sleep):
+        try:
+            asyncio.run(sched._push_loop())
+        except RuntimeError as exc:
+            assert "stop loop" in str(exc)
+    assert sched._push_last_fired == {}
+    assert sleeps[0] == 60
+    assert sched._push_fail_count == 1

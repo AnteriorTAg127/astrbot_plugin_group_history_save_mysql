@@ -261,6 +261,9 @@ class MessageSaver:
                 sender_id=sender_id,
                 image_url=url,
                 sender_name=sender_name,
+                # Pass the message arrival timestamp so live image rows share
+                # the chat row's time window instead of the persistence moment.
+                timestamp=timestamp,
             )
             if img_ok:
                 stored_urls.add(url)

@@ -29,8 +29,8 @@ class ImagesMixin:
             sender_id: 发送者 QQ 号（字符串形式）
             image_url: 图片 URL
             sender_name: 发送者昵称（可选，默认空字符串）
-            timestamp: 消息时间戳；None 取当前时间（实时消息现行为）。
-                v0.6.0 补库路径透传消息真实时间，保证图片时间窗统计正确
+            timestamp: 消息时间戳；None 取当前时间（兼容旧调用方）。
+                实时与补库路径均透传消息到达/发送时刻，保证图片时间窗统计正确
 
         Returns:
             bool: 是否插入成功（命中唯一约束的重复图片按幂等成功处理）
@@ -44,7 +44,8 @@ class ImagesMixin:
             )
             return False
         try:
-            # v0.6.0 补库路径透传消息到达时刻；实时路径缺省取当前时间
+            # Message timestamp from the caller; fall back to now only for
+            # legacy callers that omit it.
             if timestamp is None:
                 timestamp = datetime.now()
             async with self.pool.acquire() as conn:
