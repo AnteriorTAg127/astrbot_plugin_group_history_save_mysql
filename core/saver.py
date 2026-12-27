@@ -400,8 +400,8 @@ class MessageSaver:
 
         补库刚写完，按群批量查询已存在 message_id / 图片 URL，跳过补库已写入
         的整条记录、过滤已存在的图片 URL 后再落库，从数据面消除两条写路径的
-        重复行（不建唯一索引）；空 message_id 的记录不去重、正常落库
-        （v0.6.1 设计：空 id 消息只来自实时缓冲单源）。
+        重复行；唯一索引与 INSERT IGNORE 为兜底幂等防线。空 message_id 的
+        记录不去重、正常落库（v0.6.1 设计：空 id 消息只来自实时缓冲单源）。
 
         group_id: 仅 flush 该群的缓冲记录（v0.6.1 按群门控）；None 全量 flush。
 
@@ -413,8 +413,8 @@ class MessageSaver:
         pending = self._partition_pending(group_id)
         ok = 0
 
-        # 按群分组，逐组批量查已存在 message_id / 图片 URL；两个查询各自兜底：
-        # 异常记 error 日志并退化为空集（按"全不存在"处理），不阻断 flush
+        # 按群分组，逐组批量查已存在 message_id / 图片 URL；任一查询失败
+        # 必须 fail-closed：告警并把该群记录整批回缓冲，绝不按"全不存在"写入。
         by_group: dict[str, list[dict]] = {}
         for record in pending:
             by_group.setdefault(record["group_id"], []).append(record)
@@ -428,15 +428,18 @@ class MessageSaver:
                     existing_ids = await self.mysql_mgr.get_existing_message_ids(
                         gid, ids
                     )
-            except Exception as e:
-                logger.error(f"[HistorySave] 查询已存在消息 ID 失败: {e}")
-            try:
                 if urls:
                     existing_urls = await self.mysql_mgr.get_existing_image_urls(
                         gid, urls
                     )
             except Exception as e:
-                logger.error(f"[HistorySave] 查询已存在图片链接失败: {e}")
+                logger.error(
+                    f"[HistorySave] 查询群 {gid} 已存在消息/图片失败，"
+                    f"跳过本批去重补录（{len(records)} 条已回缓冲）: {e}"
+                )
+                for record in records:
+                    self._rebuffer(record)
+                continue
             for record in records:
                 # 空 message_id 不去重、正常落库（v0.6.1 设计：空 id 消息只来自
                 # 实时缓冲单源，补库侧已跳过，无重复源）

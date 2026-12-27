@@ -7,7 +7,7 @@
 
 import json
 import sqlite3
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 from astrbot.api import logger
 
@@ -323,7 +323,7 @@ class SummarySettingsMixin:
                 (
                     str(group_id),
                     str(sender_id),
-                    datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+                    datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
                 ),
             )
             await self.db.commit()

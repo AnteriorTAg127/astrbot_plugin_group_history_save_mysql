@@ -123,9 +123,7 @@ class GroupCommands:
             return f"清理完成：删除了 {deleted} 条 {actual_days} 天前的图片记录。"
         return "清理失败，请检查数据库连接。"
 
-    async def group_backfill(
-        self, event, group_id: str = "", hours: str = ""
-    ) -> str:
+    async def group_backfill(self, event, group_id: str = "", hours: str = "") -> str:
         """强制对指定群补库（管理员，可随时触发一次）。返回回复文案。
 
         用法: /补库 [群号] [小时数]

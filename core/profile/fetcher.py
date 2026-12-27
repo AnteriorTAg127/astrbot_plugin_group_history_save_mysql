@@ -212,7 +212,7 @@ async def _fetch_raw_group_history(
                 ),
                 timeout=_ONEBOT_TIMEOUT,
             )
-        except asyncio.TimeoutError:
+        except TimeoutError:
             logger.warning(
                 "[Profile] OneBot 历史拉取超时（第 %d 轮，>%ds）：group_id=%s",
                 round_no,

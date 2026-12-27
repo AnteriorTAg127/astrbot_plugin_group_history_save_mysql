@@ -33,7 +33,7 @@ class ImagesMixin:
                 v0.6.0 补库路径透传消息真实时间，保证图片时间窗统计正确
 
         Returns:
-            bool: 是否插入成功
+            bool: 是否插入成功（命中唯一约束的重复图片按幂等成功处理）
         """
         # image_url 列为 VARCHAR(1024)：超长链接跳过入库并告警，
         # 避免严格模式下整条插入失败（且不影响同消息的文本记录）
@@ -49,9 +49,11 @@ class ImagesMixin:
                 timestamp = datetime.now()
             async with self.pool.acquire() as conn:
                 async with conn.cursor() as cur:
+                    # uq_group_image_url 保证 (group_id, image_url) 幂等：
+                    # 唯一键冲突时忽略，不产生重复行且不误报写入失败
                     await self._execute(
                         cur,
-                        """INSERT INTO image_records
+                        """INSERT IGNORE INTO image_records
                            (timestamp, group_id, sender_id, sender_name, image_url)
                            VALUES (%s, %s, %s, %s, %s)""",
                         (timestamp, group_id, sender_id, sender_name, image_url),
@@ -65,7 +67,8 @@ class ImagesMixin:
         """按群批量查询已存在的图片 URL 集合（v0.6.0 重载补库图片去重用）。
 
         过滤空串；IN 列表分块（每块 ≤500）避免超长 SQL；全部参数化绑定；
-        异常 ``_log_op_error`` 后返回空集（让上层按"全不存在"处理，不阻断补库）。
+        异常 ``_log_op_error`` 后向上抛出（fail-closed：让上层跳过写入，
+        而非把查询失败误判为「全不存在」造成重复入库）。
         """
         items = [url for url in (urls or []) if url]
         if not items:
@@ -92,7 +95,7 @@ class ImagesMixin:
             return existing
         except Exception as e:
             self._log_op_error("get_existing_image_urls", "查询群内已存在图片链接", e)
-            return set()
+            raise
 
     async def clean_old_images(self, retention_days: int) -> int:
         """清理指定天数之前的图片记录。

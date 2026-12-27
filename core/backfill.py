@@ -160,9 +160,20 @@ class ReloadBackfill:
         if self.saver is None or not self.saver.is_initialized:
             return
         try:
+            # Honor the Web-configured auto-backfill master switch and the
+            # group whitelist before touching the protocol API or MySQL.
+            enabled = await self.config_mgr.get_setting("backfill_enabled", "true")
+            if str(enabled).strip().lower() != "true":
+                return
             group_id = str(event.get_group_id())
             if not group_id or group_id in self._backfilled_groups:
                 return  # 无群号或该群本周期已补库（后续消息不重复触发）
+            try:
+                group_id_int = int(group_id)
+            except (ValueError, TypeError):
+                return
+            if not await self.config_mgr.is_group_enabled(group_id_int):
+                return
             # 取这条消息的真实 message_seq（最新视图为空时的回退锚点）
             seq = None
             raw = getattr(getattr(event, "message_obj", None), "raw_message", None)
@@ -172,13 +183,13 @@ class ReloadBackfill:
                 return
             if isinstance(raw, dict):
                 seq = raw.get("message_seq") or raw.get("seq")
-            if not isinstance(seq, int):
+            if not isinstance(seq, int) or isinstance(seq, bool):
                 logger.warning(
-                    "[HistorySave] 重载自动补库：群 %s 消息无 message_seq，"
-                    "无法定位补库起点，跳过该群",
+                    "[HistorySave] 重载自动补库：群 %s 消息无有效 message_seq（%r），"
+                    "跳过本次触发，不永久标记该群",
                     group_id,
+                    seq,
                 )
-                self._backfilled_groups.add(group_id)  # 标记避免每次消息都尝试
                 return
             self._backfilled_groups.add(group_id)  # 防重入
             if group_id in self._active_groups:

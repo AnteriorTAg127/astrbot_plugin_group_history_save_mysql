@@ -167,7 +167,7 @@ class ProfileMixin:
                 self.profile_service.run_analysis(sender_id, group_id, event=None),
                 timeout=PROFILE_ANALYZE_TIMEOUT,
             )
-        except asyncio.TimeoutError:
+        except TimeoutError:
             logger.error(
                 f"[Profile] Web 触发分析超时（>{PROFILE_ANALYZE_TIMEOUT}s）："
                 f"sender={sender_id} group={group_id or 'all'}"

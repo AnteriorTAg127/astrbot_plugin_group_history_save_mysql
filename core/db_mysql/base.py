@@ -145,7 +145,7 @@ class MySQLManagerBase:
                 return True
             finally:
                 self.pool._record_destroyed(conn)
-        except asyncio.TimeoutError:
+        except TimeoutError:
             logger.warning(f"[HistorySave] MySQL 连接探测超时 ({timeout}s)")
             return False
         except Exception as e:
@@ -205,6 +205,7 @@ class MySQLManagerBase:
                         INDEX idx_group_time (group_id, timestamp),
                         INDEX idx_sender_time (sender_id, timestamp),
                         INDEX idx_group_sender_time (group_id, sender_id, timestamp),
+                        UNIQUE INDEX uq_group_message_id (group_id, message_id),
                         INDEX idx_message_id (message_id),
                         INDEX idx_timestamp (timestamp)
                     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
@@ -223,7 +224,8 @@ class MySQLManagerBase:
                         sender_name VARCHAR(128) NOT NULL DEFAULT '',
                         image_url VARCHAR(1024) NOT NULL,
                         INDEX idx_img_time (timestamp),
-                        INDEX idx_img_group (group_id)
+                        INDEX idx_img_group (group_id),
+                        UNIQUE INDEX uq_group_image_url (group_id, image_url)
                     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
                 """,
                     timeout=DDL_TIMEOUT_SECONDS,
@@ -248,6 +250,9 @@ class MySQLManagerBase:
           idx_sender_time / idx_group_sender_time / idx_message_id / idx_timestamp；
           旧表由早期版本建出时 CREATE TABLE IF NOT EXISTS 为 no-op，复合索引缺失
           导致按群查询全表扫描，先查 INFORMATION_SCHEMA.STATISTICS 再 ALTER）
+        - 去重唯一约束：chat_history.(group_id, message_id) 与
+          image_records.(group_id, image_url) 幂等补建；存量重复行先按 id 保留
+          最早一条并删除其余重复行，再 ADD UNIQUE INDEX，使幂等写入对旧库生效
 
         每一步独立 try/except 包裹，失败仅记录日志（warning/error），
         绝不向上抛异常、不阻断插件启动。
@@ -389,6 +394,65 @@ class MySQLManagerBase:
                                 )
                         except Exception as e:
                             logger.warning(
+                                f"[HistorySave] 表结构迁移 {table}.{index_name} 失败: {e}"
+                            )
+
+                    # 去重唯一约束幂等补建：旧库只有普通索引，需先清理存量
+                    # (group_id, 去重键) 重复行再 ADD UNIQUE INDEX，否则 ALTER
+                    # 报 1062 失败；按 id 保留最早一条，避免破坏历史顺序。
+                    # 清空 message_id 的行不参与去重（不同空 id 消息应各自保留）。
+                    unique_indexes = [
+                        ("chat_history", "uq_group_message_id", "group_id, message_id"),
+                        ("image_records", "uq_group_image_url", "group_id, image_url"),
+                    ]
+                    for table, index_name, columns in unique_indexes:
+                        try:
+                            await self._execute(
+                                cur,
+                                "SELECT INDEX_NAME FROM INFORMATION_SCHEMA.STATISTICS"
+                                " WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = %s AND INDEX_NAME = %s"
+                                " LIMIT 1",
+                                (table, index_name),
+                                timeout=DDL_TIMEOUT_SECONDS,
+                            )
+                            row = await cur.fetchone()
+                            if row:
+                                continue
+                            dedup_col = (
+                                "message_id" if table == "chat_history" else "image_url"
+                            )
+                            # 仅删除重复行（同 group_id + 非空去重键，id 更大的旧重复行）
+                            await self._execute(
+                                cur,
+                                f"""DELETE d FROM {table} d
+                                    JOIN (
+                                        SELECT group_id, {dedup_col}, MIN(id) AS keep_id
+                                        FROM {table}
+                                        WHERE {dedup_col} <> ''
+                                        GROUP BY group_id, {dedup_col}
+                                        HAVING COUNT(*) > 1
+                                    ) dup
+                                      ON d.group_id = dup.group_id
+                                     AND d.{dedup_col} = dup.{dedup_col}
+                                     AND d.id > dup.keep_id""",
+                                timeout=DDL_TIMEOUT_SECONDS,
+                            )
+                            removed = cur.rowcount
+                            if removed:
+                                logger.warning(
+                                    f"[HistorySave] 表结构迁移: {table} 清理 {removed} 条"
+                                    f"存量重复行（保留每组最早一条）"
+                                )
+                            await self._execute(
+                                cur,
+                                f"ALTER TABLE {table} ADD UNIQUE INDEX {index_name} ({columns})",
+                                timeout=DDL_TIMEOUT_SECONDS,
+                            )
+                            logger.info(
+                                f"[HistorySave] 表结构迁移: {table} 已新增唯一索引 {index_name}"
+                            )
+                        except Exception as e:
+                            logger.error(
                                 f"[HistorySave] 表结构迁移 {table}.{index_name} 失败: {e}"
                             )
         except Exception as e:

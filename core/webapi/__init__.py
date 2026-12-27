@@ -9,11 +9,9 @@ base.py 定义，此处以冗余别名形式再导出，供装配层（core/boot
 从包表面导入；公开符号面 __all__ 保持不变。
 """
 
-from .base import (
-    ProfileFacade as ProfileFacade,
-    StatsFacade as StatsFacade,
-    SummaryFacade as SummaryFacade,
-)
+from .base import ProfileFacade as ProfileFacade
+from .base import StatsFacade as StatsFacade
+from .base import SummaryFacade as SummaryFacade
 from .base import WebAPIBase, _to_jsonable, make_challenge
 from .profile import ProfileMixin
 from .query import QueryMixin
