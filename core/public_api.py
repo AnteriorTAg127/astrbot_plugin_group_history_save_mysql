@@ -9,7 +9,6 @@
 """
 
 import inspect
-import logging
 import time
 from datetime import datetime
 from typing import TYPE_CHECKING
@@ -81,28 +80,10 @@ def _infer_caller() -> str:
     return "unknown"
 
 
-def _service_caller(service_id: str) -> str:
-    """Build the audit caller tag for a v4.30.5 plugin service call.
-
-    Service dispatches run inside ``plugin_scope(provider_id)``, so stack
-    inspection would only ever see the provider's own frames. Tag the call
-    explicitly to distinguish it from legacy module-import calls.
-    """
-    return f"{_SERVICE_CALLER_PREFIX}{service_id}"
-
-
 def _log_service_call(method: str, caller: str) -> None:
     """Emit a distinct audit log line for calls arriving through the service."""
     if caller.startswith(_SERVICE_CALLER_PREFIX):
         logger.info(
-            "[HistorySave] plugin service call: service=%s method=%s",
-            caller[len(_SERVICE_CALLER_PREFIX) :],
-            method,
-        )
-        # astrbot.api.logger is a context-aware proxy: with no active plugin
-        # scope it can stay silent when no AstrBot handler is running. Mirror
-        # the audit line to the standard logging logger used by the host.
-        logging.getLogger("astrbot").info(
             "[HistorySave] plugin service call: service=%s method=%s",
             caller[len(_SERVICE_CALLER_PREFIX) :],
             method,

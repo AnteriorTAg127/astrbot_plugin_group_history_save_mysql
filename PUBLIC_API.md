@@ -39,7 +39,7 @@ from typing import TYPE_CHECKING, cast
 from astrbot.api.star import ServiceUnavailableError
 
 if TYPE_CHECKING:
-    from contract.history_query import HistoryQueryService
+    from contract.history-query import HistoryQueryService
 
 try:
     service = cast(
