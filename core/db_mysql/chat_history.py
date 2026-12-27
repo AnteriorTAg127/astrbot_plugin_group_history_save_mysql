@@ -12,6 +12,8 @@ import aiomysql
 
 from astrbot.api import logger
 
+from .errors import check_insert_warnings, is_duplicate_key_error
+
 
 class ChatHistoryMixin:
     """聊天记录读写 Mixin：插入、条件查询、按 ID 批量查询、群内已存在 ID 查重。"""
@@ -58,9 +60,11 @@ class ChatHistoryMixin:
                 timestamp = datetime.now()
             async with self.pool.acquire() as conn:
                 async with conn.cursor() as cur:
-                    # uq_group_message_id 保证 (group_id, message_id) 幂等：
-                    # 唯一键冲突时忽略，不产生重复行且不误报写入失败；
-                    # 空 message_id 不冲突（MySQL 唯一索引允许多个空串）
+                    # uq_group_message_id 保证 (group_id, message_id) 幂等；
+                    # 空 message_id 存 NULL（MySQL 唯一索引允许多个 NULL，
+                    # 不允许多个空串），保证同群多条无 ID 消息都能落库。
+                    # SHOW WARNINGS 区分「重复键忽略」与严格模式截断/超长，
+                    # 后者不再是静默成功。
                     await self._execute(
                         cur,
                         """INSERT IGNORE INTO chat_history
@@ -73,13 +77,16 @@ class ChatHistoryMixin:
                             sender_name,
                             message_type,
                             content,
-                            message_id,
+                            message_id or None,
                             at_list,
                             reply_id,
                         ),
                     )
+                    await check_insert_warnings(cur, "chat_history")
             return True
         except Exception as e:
+            if is_duplicate_key_error(e):
+                return True
             logger.error(f"[HistorySave] 插入聊天记录失败: {e}")
             return False
 

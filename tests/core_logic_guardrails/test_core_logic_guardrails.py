@@ -148,12 +148,14 @@ def _make_backfill(config, saver=None):
 
 
 class _FakeCursor:
-    def __init__(self, execute_result=0, rows=None, fail_on=None):
+    def __init__(self, execute_result=0, rows=None, fail_on=None, warnings=None):
         self.execute_result = execute_result
         self.rows = rows if rows is not None else []
         self.fail_on = fail_on
         self.statements = []
         self.rowcount = 0
+        self.warnings = warnings if warnings is not None else []
+        self._pending_rows = self.rows
 
     def cursor(self):
         return self
@@ -168,13 +170,17 @@ class _FakeCursor:
         if self.fail_on and self.fail_on in sql:
             raise RuntimeError(f"simulated failure on {self.fail_on}")
         self.statements.append((sql, params))
+        if sql.startswith("SHOW WARNINGS"):
+            self._pending_rows = self.warnings
+        else:
+            self._pending_rows = self.rows
         return self.execute_result
 
     async def fetchone(self):
-        return self.rows[0] if self.rows else None
+        return self._pending_rows[0] if self._pending_rows else None
 
     async def fetchall(self):
-        return self.rows
+        return self._pending_rows
 
 
 class _FakeAcquire:
@@ -279,7 +285,47 @@ def test_create_tables_declares_unique_constraints():
     asyncio.run(base._create_tables())
     ddl = "\n".join(sql for sql, _ in cur.statements)
     assert "UNIQUE INDEX uq_group_message_id (group_id, message_id)" in ddl
-    assert "UNIQUE INDEX uq_group_image_url (group_id, image_url)" in ddl
+    assert (
+        f"UNIQUE INDEX uq_group_image_url"
+        f" (group_id, image_url({BASE.IMAGE_URL_UNIQUE_PREFIX}))"
+    ) in ddl
+    # utf8mb4: group_id VARCHAR(32) = 128B + prefix * 4 must fit InnoDB's 3072B limit
+    key_bytes = 32 * BASE.UTF8MB4_MAX_BYTES_PER_CHAR + (
+        BASE.IMAGE_URL_UNIQUE_PREFIX * BASE.UTF8MB4_MAX_BYTES_PER_CHAR
+    )
+    assert key_bytes <= BASE.INNODB_MAX_KEY_BYTES
+    assert "message_id VARCHAR(64) NULL DEFAULT NULL" in ddl
+
+
+def test_migrate_schema_failure_rolls_back_and_raises():
+    cur = _FakeCursor(rows=[], fail_on="ADD UNIQUE INDEX uq_group_image_url")
+    base = BASE.MySQLManagerBase.__new__(BASE.MySQLManagerBase)
+    base.pool = _FakePool(cur)
+    try:
+        asyncio.run(base._migrate_schema())
+    except RuntimeError as exc:
+        assert "ADD UNIQUE INDEX uq_group_image_url" in str(exc)
+    else:
+        raise AssertionError("migration DDL failure must propagate")
+    sqls = [sql for sql, _ in cur.statements]
+    assert "START TRANSACTION" in sqls
+    assert "ROLLBACK" in sqls
+    assert sqls.index("ROLLBACK") > sqls.index(
+        next(s for s in sqls if "DELETE d FROM image_records" in s)
+    )
+
+
+def test_migrate_schema_normalizes_empty_message_id_to_null():
+    cur = _FakeCursor(rows=[])
+    base = BASE.MySQLManagerBase.__new__(BASE.MySQLManagerBase)
+    base.pool = _FakePool(cur)
+    asyncio.run(base._migrate_schema())
+    sqls = [sql for sql, _ in cur.statements]
+    assert "UPDATE chat_history SET message_id = NULL WHERE message_id = ''" in sqls
+    assert any(
+        "LEFT(image_url, 700)" in sql and "DELETE d FROM image_records" in sql
+        for sql in sqls
+    )
 
 
 def test_migrate_schema_deduplicates_before_unique_index():
@@ -337,6 +383,202 @@ def test_insert_chat_message_is_idempotent():
     )
     assert ok is True
     assert "INSERT IGNORE INTO chat_history" in cur.statements[0][0]
+    assert cur.statements[0][1][6] == "mid-1"
+    assert any(sql.startswith("SHOW WARNINGS") for sql, _ in cur.statements)
+
+
+def test_insert_chat_message_empty_id_stores_null():
+    cur = _FakeCursor()
+    db = _make_db_mixin(CHAT_HISTORY.ChatHistoryMixin, cur)
+    assert asyncio.run(
+        db.insert_chat_message(
+            group_id="12345",
+            sender_id="999",
+            sender_name="tester",
+            message_type="text",
+            content="hello",
+            message_id="",
+        )
+    )
+    assert cur.statements[0][1][6] is None
+
+
+def test_insert_chat_message_truncation_warning_is_not_silent():
+    cur = _FakeCursor(warnings=[(0, 1406, "Data too long for column 'content'")])
+    db = _make_db_mixin(CHAT_HISTORY.ChatHistoryMixin, cur)
+    assert (
+        asyncio.run(
+            db.insert_chat_message(
+                group_id="12345",
+                sender_id="999",
+                sender_name="tester",
+                message_type="text",
+                content="x" * 99999,
+                message_id="mid-1",
+            )
+        )
+        is False
+    )
+
+
+def test_insert_duplicate_warning_stays_idempotent():
+    cur = _FakeCursor(warnings=[(0, 1062, "Duplicate entry")])
+    db = _make_db_mixin(CHAT_HISTORY.ChatHistoryMixin, cur)
+    assert asyncio.run(
+        db.insert_chat_message(
+            group_id="12345",
+            sender_id="999",
+            sender_name="tester",
+            message_type="text",
+            content="hello",
+            message_id="mid-1",
+        )
+    )
+
+
+def test_backfill_existing_id_query_failure_does_not_stamp_group():
+    """Dedup query failures must be isolated without stamping the group."""
+    config = _FakeConfig({"backfill_enabled": "true"}, enabled_groups={12345})
+    bf = _make_backfill(config)
+
+    async def fake_read_int(key, default, lo, hi):
+        return default
+
+    async def fake_window(group_id=None, hours=None):
+        return datetime(2026, 1, 1)
+
+    client = types.SimpleNamespace(api=types.SimpleNamespace())
+    bf.context = types.SimpleNamespace(
+        platform_manager=types.SimpleNamespace(
+            get_insts=lambda: [
+                types.SimpleNamespace(
+                    meta=lambda: types.SimpleNamespace(name="aiocqhttp"),
+                    get_client=lambda: client,
+                )
+            ]
+        )
+    )
+
+    async def recent(group_id, limit):
+        return []
+
+    async def call_action(action, **kwargs):
+        return {
+            "messages": [
+                {
+                    "message_id": 101,
+                    "time": 1767225600,
+                    "sender": {"user_id": 999, "nickname": "tester"},
+                    "message": [{"type": "text", "data": {"text": "hello"}}],
+                }
+            ]
+        }
+
+    client.api.call_action = call_action
+    bf.mysql_mgr = types.SimpleNamespace(
+        get_recent_messages=recent,
+    )
+
+    async def fail_ids(group_id, ids):
+        raise RuntimeError("dedup query outage")
+
+    bf.mysql_mgr.get_existing_message_ids = fail_ids
+    bf._read_int_setting = fake_read_int
+    bf._compute_window_start = fake_window
+    bf._backfill_group = BACKFILL.ReloadBackfill._backfill_group.__get__(bf)
+
+    async def end_backfill(gid):
+        return None
+
+    bf.saver.end_backfill = end_backfill
+
+    async def run_then_wait():
+        await bf.maybe_trigger(_FakeEvent(group_id="12345", seq=77))
+        tasks = list(bf._tasks)
+        await asyncio.gather(*tasks, return_exceptions=True)
+
+    asyncio.run(run_then_wait())
+    assert "12345" in bf._backfilled_groups
+
+
+def test_backfill_task_creation_failure_does_not_stamp_group():
+    config = _FakeConfig({"backfill_enabled": "true"}, enabled_groups={12345})
+    bf = _make_backfill(config)
+
+    async def fake_read_int(key, default, lo, hi):
+        return default
+
+    async def fake_window(group_id=None, hours=None):
+        return datetime(2026, 1, 1)
+
+    def fail_create(coro):
+        coro.close()
+        raise RuntimeError("event loop closed")
+
+    bf._read_int_setting = fake_read_int
+    bf._compute_window_start = fake_window
+    with patch.object(BACKFILL.asyncio, "create_task", side_effect=fail_create):
+        asyncio.run(bf.maybe_trigger(_FakeEvent(group_id="12345", seq=77)))
+    assert "12345" not in bf._backfilled_groups
+    assert bf._active_groups == set()
+
+
+def _raise_now(msg):
+    raise RuntimeError(msg)
+
+
+def test_backfill_message_id_isolation_keeps_group_retryable():
+    """A failing get_existing_message_ids must be isolated by _backfill_group."""
+    bf = _make_backfill(_FakeConfig())
+    client = types.SimpleNamespace(api=types.SimpleNamespace())
+    bf.context = types.SimpleNamespace(
+        platform_manager=types.SimpleNamespace(
+            get_insts=lambda: [
+                types.SimpleNamespace(
+                    meta=lambda: types.SimpleNamespace(name="aiocqhttp"),
+                    get_client=lambda: client,
+                )
+            ]
+        )
+    )
+
+    async def recent(group_id, limit):
+        return []
+
+    async def fail_ids(group_id, ids):
+        raise RuntimeError("dedup query outage")
+
+    async def fetch(**kwargs):
+        return {
+            "messages": [
+                {
+                    "message_id": 101,
+                    "time": 1767225600,
+                    "sender": {"user_id": 999, "nickname": "tester"},
+                    "message": [{"type": "text", "data": {"text": "hello"}}],
+                }
+            ]
+        }
+
+    bf.mysql_mgr = types.SimpleNamespace(
+        get_recent_messages=recent, get_existing_message_ids=fail_ids
+    )
+    client.api.get_group_msg_history = fetch
+    ended = []
+
+    async def end_backfill(group_id):
+        ended.append(group_id)
+
+    bf.saver = types.SimpleNamespace(
+        begin_backfill=lambda gid: None, end_backfill=end_backfill
+    )
+    result = asyncio.run(
+        bf._backfill_group(
+            "12345", window_start=datetime(2026, 1, 1), round_cap=10, max_rounds=1
+        )
+    )
+    assert result == dict(BACKFILL._ZERO_COUNTS)
+    assert ended == ["12345"]
 
 
 def test_insert_image_record_is_idempotent():
@@ -501,7 +743,9 @@ def test_push_report_all_groups_fail_raises_stats_push_error():
     except STATS_SERVICE.StatsPushError as exc:
         assert "全部失败" in str(exc)
     else:
-        raise AssertionError("push_report must raise StatsPushError when all groups fail")
+        raise AssertionError(
+            "push_report must raise StatsPushError when all groups fail"
+        )
 
 
 def test_push_report_partial_failure_does_not_raise():

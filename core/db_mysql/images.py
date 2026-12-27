@@ -9,6 +9,7 @@ from astrbot.api import logger
 
 # DDL 超时常量（DDL_TIMEOUT_SECONDS）定义于 base.py
 from .base import DDL_TIMEOUT_SECONDS
+from .errors import check_insert_warnings, is_duplicate_key_error
 
 
 class ImagesMixin:
@@ -50,8 +51,8 @@ class ImagesMixin:
                 timestamp = datetime.now()
             async with self.pool.acquire() as conn:
                 async with conn.cursor() as cur:
-                    # uq_group_image_url 保证 (group_id, image_url) 幂等：
-                    # 唯一键冲突时忽略，不产生重复行且不误报写入失败
+                    # uq_group_image_url (group_id, image_url(700)) 保证幂等；
+                    # SHOW WARNINGS 区分重复键忽略与严格模式截断/超长错误
                     await self._execute(
                         cur,
                         """INSERT IGNORE INTO image_records
@@ -59,8 +60,11 @@ class ImagesMixin:
                            VALUES (%s, %s, %s, %s, %s)""",
                         (timestamp, group_id, sender_id, sender_name, image_url),
                     )
+                    await check_insert_warnings(cur, "image_records")
             return True
         except Exception as e:
+            if is_duplicate_key_error(e):
+                return True
             logger.error(f"[HistorySave] 插入图片记录失败: {e}")
             return False
 

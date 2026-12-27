@@ -191,8 +191,12 @@ class ReloadBackfill:
                     seq,
                 )
                 return
-            self._backfilled_groups.add(group_id)  # 防重入
+            # 防重入：每群重启仅触发一次自动补库，但任务创建失败时不盖章，
+            # 让后续消息仍可重试补库
+            should_stamp = group_id not in self._backfilled_groups
             if group_id in self._active_groups:
+                if should_stamp:
+                    self._backfilled_groups.add(group_id)
                 return  # 该群已有补库任务在跑（force 指令等），本次不再重复触发
             if self.saver is not None:
                 self.saver.begin_backfill(group_id)
@@ -207,16 +211,24 @@ class ReloadBackfill:
             )
             window_start = await self._compute_window_start(group_id)
             self._active_groups.add(group_id)
-            task = asyncio.create_task(
-                self._backfill_group(group_id, seq, window_start, round_cap, max_rounds)
-            )
+            try:
+                task = asyncio.create_task(
+                    self._backfill_group(
+                        group_id, seq, window_start, round_cap, max_rounds
+                    )
+                )
+            except Exception:
+                self._active_groups.discard(group_id)
+                raise
             self._tasks.add(task)
 
-            def _on_done(t: asyncio.Task):
+            def _on_done(t: asyncio.Task, stamped: bool = should_stamp):
                 self._tasks.discard(t)
                 self._active_groups.discard(group_id)
 
             task.add_done_callback(_on_done)
+            if should_stamp:
+                self._backfilled_groups.add(group_id)
             logger.info(
                 "[HistorySave] 重载自动补库：群 %s 首条消息触发（起点 seq=%s，"
                 "窗口 %s，单轮 %d 条，最多 %d 轮）",
@@ -662,23 +674,43 @@ class ReloadBackfill:
             #    stats 侧 MAX(id)=窗口内最后一条 的昵称查询假设依赖 id 与时间同向）
             parsed.sort(key=lambda item: item["timestamp"])
 
-            # 5) 去重：message_id 批量比对已存在；图片 URL 按群批量比对已存在
+            # 5) 去重：message_id 批量比对已存在；图片 URL 按群批量比对已存在。
+            #    fail-closed：任一查询异常则整群跳过本轮入库并返回零计数，
+            #    不盖章的触发路径可在后续消息重试，且 finally 仍执行收尾链。
             ids = [item["message_id"] for item in parsed if item["message_id"]]
             existing_ids: set[str] = set()
-            if ids:
-                existing_ids = await self.mysql_mgr.get_existing_message_ids(
-                    group_id, ids
-                )
             pending_urls: list[str] = []
+            if ids:
+                try:
+                    existing_ids = await self.mysql_mgr.get_existing_message_ids(
+                        group_id, ids
+                    )
+                except Exception:
+                    logger.error(
+                        "[HistorySave] 重载自动补库：群 %s 查询已存在 message_id"
+                        " 失败，跳过本轮写入（后续消息可重试）",
+                        group_id,
+                        exc_info=True,
+                    )
+                    return dict(_ZERO_COUNTS)
             for item in parsed:
                 if item["message_id"] and item["message_id"] in existing_ids:
                     continue
                 pending_urls.extend(item["image_urls"])
             existing_urls: set[str] = set()
             if pending_urls:
-                existing_urls = await self.mysql_mgr.get_existing_image_urls(
-                    group_id, pending_urls
-                )
+                try:
+                    existing_urls = await self.mysql_mgr.get_existing_image_urls(
+                        group_id, pending_urls
+                    )
+                except Exception:
+                    logger.error(
+                        "[HistorySave] 重载自动补库：群 %s 查询已存在图片 URL"
+                        " 失败，跳过本轮写入（后续消息可重试）",
+                        group_id,
+                        exc_info=True,
+                    )
+                    return dict(_ZERO_COUNTS)
 
             # 6) 逐条入库：空 message_id 跳过（F4）；message_id 已存在跳过；
             #    聊天记录/图片分别入库，单条失败不中断

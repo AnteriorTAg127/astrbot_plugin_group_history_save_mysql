@@ -9,8 +9,11 @@
 import asyncio
 import time
 
+import aiomysql
+
 from astrbot.api import logger
 
+from .errors import is_duplicate_key_error
 from .pool import (
     CREATE_RETRY_BACKOFF_SECONDS,
     RESET_PENDING_WAIT_SECONDS,
@@ -37,6 +40,13 @@ QUERY_TIMEOUT_SECONDS = 30.0
 # 可能耗时数分钟，不能用业务查询超时兜住，否则 DDL 被中途砍断后反复重试
 # 始终无法完成（与外层初始化超时的放宽相配合）
 DDL_TIMEOUT_SECONDS = 300.0
+
+# InnoDB 单索引键长上限；utf8mb4 每字符最多 4 字节。
+# image_records 唯一索引键为 (group_id VARCHAR(32), image_url 前缀)：
+# 32*4 + 700*4 = 2928 字节 < 3072，留足余量兼容旧表/不同行格式。
+INNODB_MAX_KEY_BYTES = 3072
+UTF8MB4_MAX_BYTES_PER_CHAR = 4
+IMAGE_URL_UNIQUE_PREFIX = 700
 
 
 class MySQLManagerBase:
@@ -199,7 +209,7 @@ class MySQLManagerBase:
                         sender_name VARCHAR(128) DEFAULT '',
                         message_type VARCHAR(16) DEFAULT 'text',
                         content TEXT,
-                        message_id VARCHAR(64) DEFAULT '',
+                        message_id VARCHAR(64) NULL DEFAULT NULL,
                         at_list VARCHAR(512) DEFAULT '',
                         reply_id VARCHAR(64) DEFAULT '',
                         INDEX idx_group_time (group_id, timestamp),
@@ -225,7 +235,7 @@ class MySQLManagerBase:
                         image_url VARCHAR(1024) NOT NULL,
                         INDEX idx_img_time (timestamp),
                         INDEX idx_img_group (group_id),
-                        UNIQUE INDEX uq_group_image_url (group_id, image_url)
+                         UNIQUE INDEX uq_group_image_url (group_id, image_url(700))
                     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
                 """,
                     timeout=DDL_TIMEOUT_SECONDS,
@@ -251,11 +261,13 @@ class MySQLManagerBase:
           旧表由早期版本建出时 CREATE TABLE IF NOT EXISTS 为 no-op，复合索引缺失
           导致按群查询全表扫描，先查 INFORMATION_SCHEMA.STATISTICS 再 ALTER）
         - 去重唯一约束：chat_history.(group_id, message_id) 与
-          image_records.(group_id, image_url) 幂等补建；存量重复行先按 id 保留
-          最早一条并删除其余重复行，再 ADD UNIQUE INDEX，使幂等写入对旧库生效
+          image_records.(group_id, image_url(700)) 幂等补建；把旧库空 message_id
+          归一为 NULL（MySQL 唯一索引允许多个 NULL），再在事务内先清理存量
+          重复行、后 ADD UNIQUE INDEX；DDL 失败即整体回滚（数据不丢）并上抛，
+          避免先删数据后失败
 
-        每一步独立 try/except 包裹，失败仅记录日志（warning/error），
-        绝不向上抛异常、不阻断插件启动。
+         列类型/普通索引等可降级步骤失败仅记录日志（warning/error）；
+         唯一约束迁移必须成功，否则向上抛异常让 initialize() 走重试/放弃流程。
         """
         try:
             async with self.pool.acquire() as conn:
@@ -400,41 +412,68 @@ class MySQLManagerBase:
                     # 去重唯一约束幂等补建：旧库只有普通索引，需先清理存量
                     # (group_id, 去重键) 重复行再 ADD UNIQUE INDEX，否则 ALTER
                     # 报 1062 失败；按 id 保留最早一条，避免破坏历史顺序。
-                    # 清空 message_id 的行不参与去重（不同空 id 消息应各自保留）。
+                    # 旧库空串 message_id 先归一为 NULL（不同空 id 消息各自保留），
+                    # 全部清理与 DDL 放在同一事务中：DDL 失败时 DELETE/UPDATE 一并
+                    # 回滚，绝不「先删数据、后报 warning」。
+                    # image_url 使用 700 字符前缀索引避免超出 InnoDB 3072B 键长
+                    # 上限（32*4 + 700*4 = 2928B）；去重 SQL 使用同一前缀表达式。
+                    await self._execute(
+                        cur,
+                        "ALTER TABLE chat_history MODIFY COLUMN message_id VARCHAR(64) NULL DEFAULT NULL",
+                        timeout=DDL_TIMEOUT_SECONDS,
+                    )
                     unique_indexes = [
                         ("chat_history", "uq_group_message_id", "group_id, message_id"),
-                        ("image_records", "uq_group_image_url", "group_id, image_url"),
+                        (
+                            "image_records",
+                            "uq_group_image_url",
+                            f"group_id, image_url({IMAGE_URL_UNIQUE_PREFIX})",
+                        ),
                     ]
                     for table, index_name, columns in unique_indexes:
+                        await self._execute(
+                            cur,
+                            "SELECT INDEX_NAME FROM INFORMATION_SCHEMA.STATISTICS"
+                            " WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = %s AND INDEX_NAME = %s"
+                            " LIMIT 1",
+                            (table, index_name),
+                            timeout=DDL_TIMEOUT_SECONDS,
+                        )
+                        row = await cur.fetchone()
+                        if row:
+                            continue
+                        dedup_expr = (
+                            "message_id"
+                            if table == "chat_history"
+                            else f"LEFT(image_url, {IMAGE_URL_UNIQUE_PREFIX})"
+                        )
+                        # MySQL DDL 会隐式提交：事务内完成 UPDATE/DELETE 后执行
+                        # ADD UNIQUE INDEX；DDL 失败则 ROLLBACK 数据变更并上抛，
+                        # 保证不出现「重复行已被删、索引却没建成」。
+                        await self._execute(cur, "START TRANSACTION")
                         try:
-                            await self._execute(
-                                cur,
-                                "SELECT INDEX_NAME FROM INFORMATION_SCHEMA.STATISTICS"
-                                " WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = %s AND INDEX_NAME = %s"
-                                " LIMIT 1",
-                                (table, index_name),
-                                timeout=DDL_TIMEOUT_SECONDS,
-                            )
-                            row = await cur.fetchone()
-                            if row:
-                                continue
-                            dedup_col = (
-                                "message_id" if table == "chat_history" else "image_url"
-                            )
+                            if table == "chat_history":
+                                await self._execute(
+                                    cur,
+                                    "UPDATE chat_history SET message_id = NULL"
+                                    " WHERE message_id = ''",
+                                    timeout=DDL_TIMEOUT_SECONDS,
+                                )
                             # 仅删除重复行（同 group_id + 非空去重键，id 更大的旧重复行）
                             await self._execute(
                                 cur,
                                 f"""DELETE d FROM {table} d
                                     JOIN (
-                                        SELECT group_id, {dedup_col}, MIN(id) AS keep_id
+                                        SELECT group_id, {dedup_expr} AS dedup_key,
+                                               MIN(id) AS keep_id
                                         FROM {table}
-                                        WHERE {dedup_col} <> ''
-                                        GROUP BY group_id, {dedup_col}
+                                        WHERE {dedup_expr} IS NOT NULL AND {dedup_expr} <> ''
+                                        GROUP BY group_id, dedup_key
                                         HAVING COUNT(*) > 1
                                     ) dup
                                       ON d.group_id = dup.group_id
-                                     AND d.{dedup_col} = dup.{dedup_col}
-                                     AND d.id > dup.keep_id""",
+                                     AND {dedup_expr} = dup.dedup_key
+                                      AND d.id > dup.keep_id""",
                                 timeout=DDL_TIMEOUT_SECONDS,
                             )
                             removed = cur.rowcount
@@ -448,15 +487,29 @@ class MySQLManagerBase:
                                 f"ALTER TABLE {table} ADD UNIQUE INDEX {index_name} ({columns})",
                                 timeout=DDL_TIMEOUT_SECONDS,
                             )
-                            logger.info(
-                                f"[HistorySave] 表结构迁移: {table} 已新增唯一索引 {index_name}"
-                            )
-                        except Exception as e:
-                            logger.error(
-                                f"[HistorySave] 表结构迁移 {table}.{index_name} 失败: {e}"
-                            )
+                        except Exception:
+                            try:
+                                await self._execute(cur, "ROLLBACK")
+                            except Exception as rollback_err:
+                                logger.error(
+                                    f"[HistorySave] 表结构迁移 {table}.{index_name}"
+                                    f" 回滚失败: {rollback_err}"
+                                )
+                            raise
+                        logger.info(
+                            f"[HistorySave] 表结构迁移: {table} 已新增唯一索引 {index_name}"
+                        )
+        except (aiomysql.MySQLError, TimeoutError, OSError) as e:
+            logger.error(f"[HistorySave] 关键表结构迁移失败: {e}")
+            raise
         except Exception as e:
+            # 除纯连接池获取失败外，迁移 SQL/DDL 异常一律上抛，
+            # 不允许「先删重复行、DDL 失败却只记 warning」。
+            if "表结构迁移" in str(e) or is_duplicate_key_error(e):
+                logger.error(f"[HistorySave] 关键表结构迁移失败: {e}")
+                raise
             logger.error(f"[HistorySave] 表结构迁移失败（无法获取连接）: {e}")
+            raise
 
     async def _verify_required_columns(self) -> bool:
         """校验 chat_history 必需列（at_list / reply_id）确实存在（F7）。

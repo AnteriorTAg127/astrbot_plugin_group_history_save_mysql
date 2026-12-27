@@ -403,8 +403,8 @@ class MessageSaver:
 
         补库刚写完，按群批量查询已存在 message_id / 图片 URL，跳过补库已写入
         的整条记录、过滤已存在的图片 URL 后再落库，从数据面消除两条写路径的
-        重复行；唯一索引与 INSERT IGNORE 为兜底幂等防线。空 message_id 的
-        记录不去重、正常落库（v0.6.1 设计：空 id 消息只来自实时缓冲单源）。
+         重复行；唯一索引与 INSERT IGNORE 为兜底幂等防线。空 message_id 以
+         NULL 落库，不去重、正常保存（MySQL 唯一索引允许多个 NULL）。
 
         group_id: 仅 flush 该群的缓冲记录（v0.6.1 按群门控）；None 全量 flush。
 
