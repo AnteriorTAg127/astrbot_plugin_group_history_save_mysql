@@ -25,6 +25,8 @@ from .core.parsing import extract_at_targets, stats_fallback_text
 from .core.stats import StatsBuildError
 from .core.stats.models import StatsQuery
 from .core.stats.parser import USAGE_TEXT, StatsParseError, parse_stats_args
+from .service_impl import HistoryQueryServiceImpl
+from .service_protocol import HistoryQueryService
 
 
 @register(
@@ -55,11 +57,19 @@ class GroupHistoryPlugin(Star):
         self.commands = self.bootstrap.commands
 
         self._init_task: asyncio.Task | None = None
+        self._history_query_service: HistoryQueryServiceImpl | None = None
 
     async def initialize(self):
         """异步初始化：连接数据库、启动定时任务（委托 bootstrap 后台执行）。"""
         await self.bootstrap.initialize()
         self._init_task = self.bootstrap._init_task
+        # Publish the v4.30.5 cross-plugin service after bootstrap succeeds.
+        # The host invalidates service handles on unload/reload; terminate()
+        # therefore only shuts down bootstrap and leaves valid handles intact.
+        service_registry = getattr(self.context, "service", None)
+        if service_registry is not None:
+            self._history_query_service = HistoryQueryServiceImpl()
+            service_registry.provide((HistoryQueryService, self._history_query_service))
 
     @filter.event_message_type(filter.EventMessageType.GROUP_MESSAGE)
     # Run before angel_eye (priority sys.maxsize + 1) so the saved event still

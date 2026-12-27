@@ -17,6 +17,69 @@
 >   500 字符以内、page 控制在 1000 以内
 > - `caller` 标识为调用方**自报**，可被伪造，查询日志中的调用方仅作参考，不构成安全审计依据
 
+### 1.1 标准插件间服务（AstrBot >= 4.30.5，推荐）
+
+本插件在 `initialize()` 中通过 `ctx.service.provide()` 发布 `history-query` 服务：
+
+- `plugin_id`: `anteriortag127/astrbot_plugin_group_history_save_mysql`
+- `service_id`: `history-query`
+- 契约与类型存根：`service_protocol.py` / `contract/history-query/__init__.pyi`
+
+按需调用（`require`）：
+
+```python
+from typing import TYPE_CHECKING, cast
+
+from astrbot.api.star import ServiceUnavailableError
+
+if TYPE_CHECKING:
+    from contract.history_query import HistoryQueryService
+
+try:
+    service = cast(
+        "HistoryQueryService",
+        await self.context.service.require(
+            plugin_id="anteriortag127/astrbot_plugin_group_history_save_mysql",
+            service_id="history-query",
+        ),
+    )
+    result = await service.query_records(group_id="123456789", page=1, page_size=50)
+    counts = await service.count_messages(group_id="123456789", sender_ids=["10001"])
+except ServiceUnavailableError:
+    ...  # 提供方未启用或正在重载
+```
+
+常驻组件绑定（`attach` + `@requires_services`）：
+
+```python
+from astrbot.api.star import ServiceRequirement, Star, requires_services
+
+@requires_services([
+    ServiceRequirement(
+        "_history",
+        "anteriortag127/astrbot_plugin_group_history_save_mysql",
+        "history-query",
+    ),
+])
+class HistoryConsumer:
+    _history: "HistoryQueryService"
+
+    async def on_services_ready(self) -> None:
+        self.result = await self._history.query_records(group_id="123456789")
+
+    async def on_services_lost(self) -> None:
+        self.result = None
+
+class ConsumerPlugin(Star):
+    async def initialize(self) -> None:
+        self.consumer = HistoryConsumer()
+        self.context.service.attach(self.consumer)
+```
+
+### 1.2 旧模块导入方式（兼容保留）
+
+以下 PEP 420 namespace 导入继续有效，与标准服务共享同一份查询实现与查询日志：
+
 ```python
 from data.plugins.astrbot_plugin_group_history_save_mysql.core.public_api import query_records
 
@@ -146,6 +209,8 @@ async def fetch_all(group_id: str, max_pages: int = 10):
 ## 5. 调用方标识（caller）
 
 - 显式传入 `caller` 参数优先；
+- 经 `history-query` 标准服务发起的调用固定记为 `service:history-query`，并在 AstrBot 日志中输出
+  `[HistorySave] plugin service call: service=history-query method=...`，便于与旧导入调用区分审计；
 - 缺省时自动从**调用栈**推断第一个不属于本插件包的模块名
   （如 `data.plugins.my_plugin.core.handler` → 记为 `data.plugins.my_plugin`），推断失败记为 `"unknown"`；
 - **推断为尽力而为**：调用方使用装饰器/代理时帧信息可能被混淆，返回的模块名可能不准确，**建议显式传入 `caller`** 以获得准确审计标识；
@@ -284,5 +349,20 @@ A：查询日志只记录**经本对外接口**发起的查询，Web 面板自�
 
 | 版本 | 说明 |
 |------|------|
+| v0.8.1+ | 新增 AstrBot v4.30.5 标准插件间服务 `history-query`（契约 `service_protocol.py`、存根 `contract/history-query/__init__.pyi`、实现委托 `core.public_api`）；保留旧模块导入方式 |
 | v0.7.0 | 新增 `query_records` / `PublicAPIError` / `register_mysql_manager`；查询日志存内置 SQLite（config.db 的 query_log 表）+ Web「查询日志」tab + 保留天数可配置 |
 | v0.7.0 | 新增 `count_messages` 消息统计接口（群总计 + 批量人统计，GROUP BY 聚合，支持高并发） |
+
+## 12. 标准服务与旧 API 的兼容关系
+
+| 项目 | 标准服务 `history-query` | 旧 `core.public_api` 导入 |
+|------|--------------------------|---------------------------|
+| 适用宿主 | AstrBot >= 4.30.5 | 所有已安装本插件的宿主 |
+| 获取方式 | `ctx.service.require(...)` / `attach()`，或 `metadata.yaml` 声明依赖 | `from data.plugins.astrbot_plugin_group_history_save_mysql.core.public_api import query_records, count_messages` |
+| 参数 / 返回值 | 仅 JSON 可序列化纯数据；不含 `caller` / `mgr` / `log_mgr` 内部参数 | 支持 `caller`、`mgr`、`log_mgr` 等可选注入参数 |
+| 异常 | `PublicAPIError`（可从 `service_protocol` 或 `core.public_api` 导入）；`ServiceUnavailableError` 由宿主抛出 | `PublicAPIError` |
+| 调用方标识 | `query_log.caller = "service:history-query"`，另有独立 info 日志 | 显式 `caller` 或调用栈推断 |
+| 卸载 / 重载 | 宿主在提供方卸载或重载时自动使旧句柄失效（`ServiceUnavailableError`），新句柄通过再次 `require()` 获取；本插件不主动破坏仍有效句柄 | `terminate()` 注销模块级管理器后调用抛 `PublicAPIError`；旧模块对象需重新 import |
+| 实现 | `service_impl.HistoryQueryServiceImpl` 委托 `core.public_api.query_records` / `count_messages`，共享全部校验、查询与日志逻辑 | 同一份实现 |
+
+安全约束（§1 警告、§8 已知风险）对两种调用方式**同样适用**：全开放、无鉴权、无限流，仅应在可信插件中调用。
