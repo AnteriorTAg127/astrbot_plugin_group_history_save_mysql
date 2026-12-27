@@ -25,8 +25,6 @@ from .core.parsing import extract_at_targets, stats_fallback_text
 from .core.stats import StatsBuildError
 from .core.stats.models import StatsQuery
 from .core.stats.parser import USAGE_TEXT, StatsParseError, parse_stats_args
-from .service_impl import HistoryQueryServiceImpl
-from .service_protocol import HistoryQueryService
 
 
 @register(
@@ -57,7 +55,7 @@ class GroupHistoryPlugin(Star):
         self.commands = self.bootstrap.commands
 
         self._init_task: asyncio.Task | None = None
-        self._history_query_service: HistoryQueryServiceImpl | None = None
+        self._history_query_service: object | None = None
 
     async def initialize(self):
         """异步初始化：连接数据库、启动定时任务（委托 bootstrap 后台执行）。"""
@@ -68,6 +66,9 @@ class GroupHistoryPlugin(Star):
         # therefore only shuts down bootstrap and leaves valid handles intact.
         service_registry = getattr(self.context, "service", None)
         if service_registry is not None:
+            from .service_impl import HistoryQueryServiceImpl
+            from .service_protocol import HistoryQueryService
+
             self._history_query_service = HistoryQueryServiceImpl()
             service_registry.provide((HistoryQueryService, self._history_query_service))
 

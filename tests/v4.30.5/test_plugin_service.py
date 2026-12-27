@@ -5,12 +5,14 @@ mocked MySQL/SQLite managers; no MySQL instance is required.
 """
 
 import asyncio
+import importlib
 import json
 import logging
 import sys
 import unittest
 from logging import Handler
 from pathlib import Path
+from unittest.mock import patch
 
 from astrbot.api.star import ServiceRequirement, requires_services
 from astrbot.core.star.plugin_service import (
@@ -46,6 +48,28 @@ from data.plugins.astrbot_plugin_group_history_save_mysql.core import (  # noqa:
 
 PLUGIN_ID = "anteriortag127/astrbot_plugin_group_history_save_mysql"
 public_api = namespaced_public_api
+PLUGIN_PACKAGE = "data.plugins.astrbot_plugin_group_history_save_mysql"
+
+
+class _BlockNewHostAPIs:
+    """Meta-path finder blocking all AstrBot v4.30.5+ service symbols."""
+
+    BLOCKED = (
+        "service_contract",
+        "plugin_service",
+        "ServiceUnavailableError",
+        "ServiceRequirement",
+        "requires_services",
+    )
+
+    def find_spec(self, fullname, path=None, target=None):
+        """Raise ImportError for host service modules to emulate older AstrBot."""
+        leaf = fullname.rsplit(".", 1)[-1]
+        if fullname.startswith("astrbot.") and any(
+            leaf == name or leaf.endswith("." + name) for name in self.BLOCKED
+        ):
+            raise ImportError(f"simulated old AstrBot: no {fullname}")
+        return None
 
 
 class _FakeMySQLManager:
@@ -332,6 +356,82 @@ class TestPluginService(unittest.TestCase):
             namespaced_public_api.register_mysql_manager,
             public_api.register_mysql_manager,
         )
+
+    def test_legacy_host_without_service_api(self) -> None:
+        """AstrBot < 4.30.5 loads main.py, initializes, and runs legacy queries."""
+        from data.plugins.astrbot_plugin_group_history_save_mysql import main
+
+        protocol_name = f"{PLUGIN_PACKAGE}.service_protocol"
+        impl_name = f"{PLUGIN_PACKAGE}.service_impl"
+        blocker = _BlockNewHostAPIs()
+
+        async def run() -> None:
+            snapshot = dict(sys.modules)
+            try:
+                # Import from scratch with the host service API unavailable.
+                for name in list(sys.modules):
+                    if name == PLUGIN_PACKAGE or name.startswith(PLUGIN_PACKAGE + "."):
+                        del sys.modules[name]
+
+                with patch.object(sys, "meta_path", [blocker, *sys.meta_path]):
+                    protocol = importlib.import_module(protocol_name)
+                    self.assertNotIn(
+                        "_SERVICE_ID_ATTR", vars(protocol.HistoryQueryService)
+                    )
+                    self.assertEqual(protocol.SERVICE_ID, "history-query")
+                    self.assertTrue(
+                        asyncio.iscoroutinefunction(
+                            protocol.HistoryQueryService.query_records
+                        )
+                    )
+                    self.assertTrue(
+                        asyncio.iscoroutinefunction(
+                            protocol.HistoryQueryService.count_messages
+                        )
+                    )
+                    legacy_main = importlib.import_module(f"{PLUGIN_PACKAGE}.main")
+                    self.assertIsNot(legacy_main, main)
+                    context = type("LegacyContext", (), {})()
+                    plugin = object.__new__(legacy_main.GroupHistoryPlugin)
+                    plugin.context = context
+                    plugin.config = {}
+
+                    class _FakeBootstrap:
+                        def __init__(self) -> None:
+                            self._init_task = None
+
+                        async def initialize(self) -> None:
+                            return None
+
+                    plugin.bootstrap = _FakeBootstrap()
+                    await legacy_main.GroupHistoryPlugin.initialize(plugin)
+                    self.assertFalse(hasattr(plugin, "_history_query_service"))
+
+                    # Legacy PEP 420 import and query path still work on the old host.
+                    legacy_public_api = importlib.import_module(
+                        f"{PLUGIN_PACKAGE}.core.public_api"
+                    )
+                    legacy_public_api.register_mysql_manager(self.mysql)
+                    legacy_public_api.register_config_manager(self.log)
+                    result = await legacy_public_api.query_records(
+                        caller="legacy_host_plugin", group_id="123456789"
+                    )
+                    self.assertEqual(result["total"], 1)
+                    self.assertEqual(self.log.rows[-1]["caller"], "legacy_host_plugin")
+                    service_logs = [
+                        m
+                        for m in self.capture.messages
+                        if "plugin service call: service=history-query" in m
+                    ]
+                    self.assertFalse(service_logs, service_logs)
+                    self.assertNotIn(impl_name, sys.modules)
+                    legacy_public_api.register_mysql_manager(None)
+                    legacy_public_api.register_config_manager(None)
+            finally:
+                sys.modules.clear()
+                sys.modules.update(snapshot)
+
+        asyncio.run(run())
 
 
 if __name__ == "__main__":

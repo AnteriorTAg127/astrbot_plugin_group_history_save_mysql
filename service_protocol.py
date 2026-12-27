@@ -1,4 +1,4 @@
-"""AstrBot v4.30.5 plugin service contract for chat history queries.
+"""AstrBot v4.30.5+ plugin service contract for chat history queries.
 
 Consumer plugin ID: ``anteriortag127/astrbot_plugin_group_history_save_mysql``
 Service ID: ``history-query``
@@ -6,16 +6,22 @@ Service ID: ``history-query``
 The contract exposes only JSON-serializable data, matching the legacy
 ``core.public_api`` functions. Import ``PublicAPIError`` from here or from
 ``core.public_api`` to handle controlled errors raised by both interfaces.
+
+``@service_contract`` only exists on AstrBot >= 4.30.5 (as declared by the
+official plugin-services guide). Older hosts follow ``metadata.yaml``'s
+``astrbot_version: ">=4.16"`` and load this module without it: the Protocol
+is defined normally, and on newer hosts the host decorator is applied once
+so ``declared_service_id()`` and ``provide()`` behave exactly as documented.
 """
 
 from typing import Any, Protocol
 
-from astrbot.api.star import service_contract
-
 from .core.public_api import PublicAPIError
 
+SERVICE_ID = "history-query"
+_SERVICE_ID_ATTR = "__astrbot_service_id__"
 
-@service_contract("history-query")
+
 class HistoryQueryService(Protocol):
     """Query stored group chat history and message counts from another plugin."""
 
@@ -83,4 +89,14 @@ class HistoryQueryService(Protocol):
         ...
 
 
-__all__ = ["HistoryQueryService", "PublicAPIError"]
+try:
+    from astrbot.api.star import service_contract as _service_contract
+except ImportError:
+    pass
+else:
+    # Apply the host's exact validation and set __astrbot_service_id__ on
+    # HistoryQueryService; no shadow attribute is defined on older hosts.
+    _service_contract(SERVICE_ID)(HistoryQueryService)
+
+
+__all__ = ["HistoryQueryService", "PublicAPIError", "SERVICE_ID"]
