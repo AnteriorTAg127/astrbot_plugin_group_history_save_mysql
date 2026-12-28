@@ -2,6 +2,17 @@
 
 ## [Unreleased]
 
+### Breaking Migration Notes
+
+- **MySQL 唯一索引与迁移行为变更**：`image_records.image_url` 由 `VARCHAR(1024)` 收窄为
+  `VARCHAR(700)`，使 `UNIQUE INDEX uq_group_image_url (group_id, image_url)` 的 utf8mb4
+  键长为 2928B（< InnoDB 3072B 上限）且按完整 URL 精确判重；超过 700 字符的图片链接
+  将跳过入库并告警。`chat_history.message_id` 改为 `VARCHAR(64) NULL DEFAULT NULL`，
+  空 `message_id` 存 `NULL`，避免同群多条空 id 消息被唯一索引静默丢弃。旧库缺少唯一
+  索引时通过影子表预建去重并在单条 `RENAME TABLE` 中原子切换，迁移失败只清理影子表、
+  不删除原表数据并向上报错；切换后同群重复 URL 仅保留最早一条，按 `message_id` 去重
+  时空串会归一为 `NULL`。插件 metadata 版本不变，重启后自动执行该迁移
+
 ### Added
 
 - **历史消息补充块清理（Web 后台）**：设置页新增“预览影响范围 / 执行清理”，可手动

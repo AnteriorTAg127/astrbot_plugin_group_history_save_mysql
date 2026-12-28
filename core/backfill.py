@@ -199,8 +199,6 @@ class ReloadBackfill:
                 if should_stamp:
                     self._backfilled_groups.add(group_id)
                 return  # 该群已有补库任务在跑（force 指令等），本次不再重复触发
-            if self.saver is not None:
-                self.saver.begin_backfill(group_id)
             round_cap = await self._read_int_setting(
                 "backfill_round_cap", DEFAULT_ROUND_CAP, ROUND_CAP_MIN, ROUND_CAP_MAX
             )
@@ -211,15 +209,23 @@ class ReloadBackfill:
                 MAX_ROUNDS_MAX,
             )
             window_start = await self._compute_window_start(group_id)
+            # 门控只在所有启动前配置读取成功后打开，避免异常路径泄漏门控
+            # （门控期间新消息仅缓冲，泄漏会导致重启丢缓冲 / 永不落库）。
+            if self.saver is not None:
+                self.saver.begin_backfill(group_id)
             self._active_groups.add(group_id)
             try:
                 task = asyncio.create_task(
-                    self._backfill_group(
-                        group_id, seq, window_start, round_cap, max_rounds
+                    self._run_backfill_task(
+                        group_id,
+                        self._backfill_group(
+                            group_id, seq, window_start, round_cap, max_rounds
+                        ),
                     )
                 )
             except Exception:
                 self._active_groups.discard(group_id)
+                await self._release_gate(group_id)
                 raise
             self._tasks.add(task)
 
@@ -317,8 +323,6 @@ class ReloadBackfill:
             )
             return False
         try:
-            if self.saver is not None:
-                self.saver.begin_backfill(group_id)
             round_cap = await self._read_int_setting(
                 "backfill_round_cap", DEFAULT_ROUND_CAP, ROUND_CAP_MIN, ROUND_CAP_MAX
             )
@@ -329,10 +333,23 @@ class ReloadBackfill:
                 MAX_ROUNDS_MAX,
             )
             window_start = await self._compute_window_start(group_id, hours=hours)
+            # 同 maybe_trigger：所有启动前步骤成功后再打开门控
+            if self.saver is not None:
+                self.saver.begin_backfill(group_id)
             self._active_groups.add(group_id)
-            task = asyncio.create_task(
-                self._backfill_group(group_id, 0, window_start, round_cap, max_rounds)
-            )
+            try:
+                task = asyncio.create_task(
+                    self._run_backfill_task(
+                        group_id,
+                        self._backfill_group(
+                            group_id, 0, window_start, round_cap, max_rounds
+                        ),
+                    )
+                )
+            except Exception:
+                self._active_groups.discard(group_id)
+                await self._release_gate(group_id)
+                raise
             self._tasks.add(task)
 
             def _on_done(t: asyncio.Task):
@@ -350,10 +367,31 @@ class ReloadBackfill:
             )
             return True
         except asyncio.CancelledError:
+            await self._release_gate(group_id)
             raise
         except Exception:
             logger.error("[HistorySave] 强制补库启动失败", exc_info=True)
             return False
+
+    async def _release_gate(self, group_id: str):
+        """启动失败/取消时释放门控，清理失败仅记录日志以免掩盖原始异常。"""
+        if self.saver is None:
+            return
+        try:
+            await self.saver.end_backfill(group_id)
+        except Exception:
+            logger.warning(
+                "[HistorySave] 补库启动失败后释放门控失败: 群 %s",
+                group_id,
+                exc_info=True,
+            )
+
+    async def _run_backfill_task(self, group_id: str, coro):
+        """包装补库协程，确保完成/异常/取消后门控必定释放（含失败零计数）。"""
+        try:
+            return await coro
+        finally:
+            await self._release_gate(group_id)
 
     async def _read_int_setting(self, key: str, default: int, lo: int, hi: int) -> int:
         """读取整数插件设置并夹取到 [lo, hi]；读取/转换失败回退 default。"""

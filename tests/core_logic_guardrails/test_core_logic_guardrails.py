@@ -128,9 +128,16 @@ class _FakeSaver:
     def __init__(self, initialized=True):
         self.is_initialized = initialized
         self.backfill_started = []
+        self.backfill_ended = []
+        self.gated = set()
 
     def begin_backfill(self, group_id):
         self.backfill_started.append(group_id)
+        self.gated.add(group_id)
+
+    async def end_backfill(self, group_id):
+        self.backfill_ended.append(group_id)
+        self.gated.discard(group_id)
 
 
 def _make_backfill(config, saver=None):
@@ -630,6 +637,118 @@ def test_backfill_task_creation_failure_does_not_stamp_group():
         asyncio.run(bf.maybe_trigger(_FakeEvent(group_id="12345", seq=77)))
     assert "12345" not in bf._backfilled_groups
     assert bf._active_groups == set()
+    assert bf.saver.backfill_started == ["12345"]
+    assert bf.saver.backfill_ended == ["12345"]
+
+
+def test_backfill_startup_failures_do_not_leak_gate():
+    """Config/window failures must never leave the group gated (buffered-only)."""
+    config = _FakeConfig({"backfill_enabled": "true"}, enabled_groups={12345})
+    bf = _make_backfill(config)
+
+    async def fail_read_int(key, default, lo, hi):
+        raise RuntimeError("config outage")
+
+    async def fail_window(group_id=None, hours=None):
+        raise RuntimeError("window outage")
+
+    def fail_create(coro):
+        coro.close()
+        raise RuntimeError("event loop closed")
+
+    async def fake_read_int(key, default, lo, hi):
+        return default
+
+    async def fake_window(group_id=None, hours=None):
+        return datetime(2026, 1, 1)
+
+    bf._read_int_setting = fail_read_int
+    asyncio.run(bf.maybe_trigger(_FakeEvent(group_id="12345", seq=77)))
+    assert bf.saver.backfill_started == []
+    assert bf.saver.backfill_ended == []
+    assert "12345" not in bf._backfilled_groups
+    assert "12345" not in bf._active_groups
+
+    assert asyncio.run(bf.force_backfill("12345")) is False
+    assert bf.saver.backfill_started == []
+    assert bf.saver.backfill_ended == []
+
+    bf._read_int_setting = fake_read_int
+    bf._compute_window_start = fail_window
+    asyncio.run(bf.maybe_trigger(_FakeEvent(group_id="12345", seq=77)))
+    assert bf.saver.backfill_started == []
+    assert bf.saver.backfill_ended == []
+    assert asyncio.run(bf.force_backfill("12345")) is False
+    assert bf.saver.backfill_started == []
+    assert bf.saver.backfill_ended == []
+
+    bf._compute_window_start = fake_window
+    with patch.object(BACKFILL.asyncio, "create_task", side_effect=fail_create):
+        asyncio.run(bf.maybe_trigger(_FakeEvent(group_id="12345", seq=77)))
+        assert asyncio.run(bf.force_backfill("12345")) is False
+    assert bf.saver.backfill_started == ["12345", "12345"]
+    assert bf.saver.backfill_ended == ["12345", "12345"]
+    assert "12345" not in bf._backfilled_groups
+    assert bf._active_groups == set()
+
+
+def test_backfill_gate_release_allows_subsequent_messages_to_be_saved():
+    """After a cancelled/failed trigger, the group must not stay buffered-only."""
+    config = _FakeConfig({"backfill_enabled": "true"}, enabled_groups={12345})
+    bf = _make_backfill(config)
+
+    async def fail_read_int(key, default, lo, hi):
+        raise RuntimeError("config outage")
+
+    bf._read_int_setting = fail_read_int
+    asyncio.run(bf.maybe_trigger(_FakeEvent(group_id="12345", seq=77)))
+    assert "12345" not in bf.saver.backfill_started
+    assert "12345" not in bf._backfilled_groups
+    assert "12345" not in bf.saver.gated
+
+    # A later message can retry backfill and is not silently buffered forever.
+    async def fake_read_int(key, default, lo, hi):
+        return default
+
+    async def fake_window(group_id=None, hours=None):
+        return datetime(2026, 1, 1)
+
+    bf._read_int_setting = fake_read_int
+    bf._compute_window_start = fake_window
+
+    async def fake_backfill_group(group_id, *args, **kwargs):
+        return {"pulled": 0, "inserted_text": 0, "inserted_images": 0, "skipped": 0}
+
+    bf._backfill_group = fake_backfill_group
+
+    async def run_then_wait():
+        await bf.maybe_trigger(_FakeEvent(group_id="12345", seq=78))
+        assert "12345" in bf.saver.gated
+        await asyncio.gather(*list(bf._tasks), return_exceptions=True)
+
+    asyncio.run(run_then_wait())
+    assert bf.saver.backfill_started == ["12345"]
+    assert bf.saver.backfill_ended == ["12345"]
+    assert "12345" not in bf.saver.gated
+    assert "12345" in bf._backfilled_groups
+
+
+def test_backfill_gate_leak_regression_on_read_int_setting_failure():
+    """Reported P1 repro: _read_int_setting raising must leave gate closed."""
+    config = _FakeConfig({"backfill_enabled": "true"}, enabled_groups={12345})
+    bf = _make_backfill(config)
+
+    async def fail_read_int(key, default, lo, hi):
+        raise RuntimeError("config outage")
+
+    bf._read_int_setting = fail_read_int
+    asyncio.run(bf.maybe_trigger(_FakeEvent(group_id="12345", seq=77)))
+    assert bf.saver.backfill_started == []
+    assert bf.saver.backfill_ended == []
+    assert bf.saver.gated == set()
+    assert bf._backfilled_groups == set()
+    assert bf._active_groups == set()
+    assert list(bf._tasks) == []
 
 
 def _raise_now(msg):
