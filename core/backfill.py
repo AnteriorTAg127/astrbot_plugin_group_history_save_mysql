@@ -57,6 +57,7 @@ _ZERO_COUNTS = {
     "inserted_images": 0,
     "skipped": 0,
 }
+_FAILED_COUNTS = dict(_ZERO_COUNTS, failed=True)
 
 
 def _raw_text_content(raw: dict) -> str:
@@ -225,6 +226,20 @@ class ReloadBackfill:
             def _on_done(t: asyncio.Task, stamped: bool = should_stamp):
                 self._tasks.discard(t)
                 self._active_groups.discard(group_id)
+                # 仅在任务真正成功完成时盖章；去重查询 fail-closed、异常或
+                # 取消时撤回盖章，让后续消息可重试该群补库。
+                if not stamped or t.cancelled():
+                    return
+                try:
+                    exc = t.exception()
+                except asyncio.CancelledError:
+                    exc = None
+                if exc is not None:
+                    self._backfilled_groups.discard(group_id)
+                    return
+                result = t.result()
+                if isinstance(result, dict) and result.get("failed"):
+                    self._backfilled_groups.discard(group_id)
 
             task.add_done_callback(_on_done)
             if should_stamp:
@@ -441,7 +456,7 @@ class ReloadBackfill:
                     " client，跳过该群",
                     group_id,
                 )
-                return dict(_ZERO_COUNTS)
+                return dict(_FAILED_COUNTS)
 
             # 2) 多轮翻页拉取原始消息。
             #    round 1 不传 message_seq（协议端按最新开始）：NapCat 走
@@ -692,7 +707,7 @@ class ReloadBackfill:
                         group_id,
                         exc_info=True,
                     )
-                    return dict(_ZERO_COUNTS)
+                    return dict(_FAILED_COUNTS)
             for item in parsed:
                 if item["message_id"] and item["message_id"] in existing_ids:
                     continue
@@ -710,7 +725,7 @@ class ReloadBackfill:
                         group_id,
                         exc_info=True,
                     )
-                    return dict(_ZERO_COUNTS)
+                    return dict(_FAILED_COUNTS)
 
             # 6) 逐条入库：空 message_id 跳过（F4）；message_id 已存在跳过；
             #    聊天记录/图片分别入库，单条失败不中断

@@ -7,8 +7,8 @@ from datetime import datetime, timedelta
 
 from astrbot.api import logger
 
-# DDL 超时常量（DDL_TIMEOUT_SECONDS）定义于 base.py
-from .base import DDL_TIMEOUT_SECONDS
+# DDL 超时常量与图片 URL 列长定义于 base.py
+from .base import DDL_TIMEOUT_SECONDS, IMAGE_URL_MAX_LENGTH
 from .errors import check_insert_warnings, is_duplicate_key_error
 
 
@@ -36,9 +36,10 @@ class ImagesMixin:
         Returns:
             bool: 是否插入成功（命中唯一约束的重复图片按幂等成功处理）
         """
-        # image_url 列为 VARCHAR(1024)：超长链接跳过入库并告警，
+        # image_url 列为 VARCHAR(700)（与 group_id 组成 2928B 完整唯一键，
+        # 不超出 InnoDB 3072B 键长上限）：超长链接跳过入库并告警，
         # 避免严格模式下整条插入失败（且不影响同消息的文本记录）
-        if len(image_url) > 1024:
+        if len(image_url) > IMAGE_URL_MAX_LENGTH:
             logger.warning(
                 f"[HistorySave] 图片链接超长（{len(image_url)} 字符），已跳过入库: "
                 f"{image_url[:80]}..."
@@ -51,7 +52,7 @@ class ImagesMixin:
                 timestamp = datetime.now()
             async with self.pool.acquire() as conn:
                 async with conn.cursor() as cur:
-                    # uq_group_image_url (group_id, image_url(700)) 保证幂等；
+                    # uq_group_image_url (group_id, image_url) 保证按完整 URL 幂等；
                     # SHOW WARNINGS 区分重复键忽略与严格模式截断/超长错误
                     await self._execute(
                         cur,

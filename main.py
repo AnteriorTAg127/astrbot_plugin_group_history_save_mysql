@@ -171,7 +171,7 @@ class GroupHistoryPlugin(Star):
                 return
 
             # 每群冷却（async，时长读 stats_cooldown）：冷却期内静默忽略——
-            # 不回复，仅经 finally 的 should_call_llm(False) 阻止默认 LLM
+            # 不回复，仅经 finally 的 should_call_llm(True) 阻止默认 LLM
             if not await service.check_cooldown(str(group_id)):
                 return
 
@@ -219,7 +219,7 @@ class GroupHistoryPlugin(Star):
             # 仅阻止指令文本流入默认 LLM，禁止 stop_event() 以免宿主
             # StarRequestSubStage.process 提前 break 跳过同事件后续插件 handler
             if hasattr(event, "should_call_llm"):
-                event.should_call_llm(False)
+                event.should_call_llm(True)
 
     async def terminate(self):
         """插件卸载/停用时清理资源（委托 bootstrap，LIFO 停机）。"""

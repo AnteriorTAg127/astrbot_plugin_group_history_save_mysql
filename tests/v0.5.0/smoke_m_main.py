@@ -656,7 +656,7 @@ class TestGroupStatsCommand(unittest.TestCase):
         self.assertEqual(kind, "plain")
         self.assertIn("请在群内使用", text)
         self.assertIn("用法", text)  # 附带用法文案
-        self.assertFalse(event.call_llm)
+        self.assertTrue(event.call_llm)
 
     def test_cooldown_silent_no_reply_but_stops(self):
         plugin = _make_plugin()
@@ -665,8 +665,8 @@ class TestGroupStatsCommand(unittest.TestCase):
         results = self._handle(plugin, event, "7天")
         # 静默：无任何回复产出
         self.assertEqual(results, [])
-        # 但 should_call_llm(False) 仍被调用（防止指令文本流入默认 LLM）
-        self.assertFalse(event.call_llm)
+        # 但 should_call_llm(True) 仍被调用（阻止默认 LLM 二次回复）
+        self.assertTrue(event.call_llm)
         # 冷却拒绝后不应进入 build/render
         self.assertEqual(plugin.stats_service.build_calls, [])
         self.assertEqual(plugin.stats_service.render_calls, [])
@@ -680,7 +680,7 @@ class TestGroupStatsCommand(unittest.TestCase):
         kind, text = results[0]
         self.assertEqual(kind, "plain")
         self.assertEqual(text, USAGE_TEXT)
-        self.assertFalse(event.call_llm)
+        self.assertTrue(event.call_llm)
         self.assertEqual(plugin.stats_service.build_calls, [])
 
     def test_normal_path_yields_image_result(self):
@@ -694,7 +694,7 @@ class TestGroupStatsCommand(unittest.TestCase):
         kind, path = results[0]
         self.assertEqual(kind, "image")
         self.assertEqual(path, "/tmp/stats_card.png")
-        self.assertFalse(event.call_llm)
+        self.assertTrue(event.call_llm)
         # build 收到 StatsQuery：group_id=当前群，top_n 读 stats_top_n 配置
         self.assertEqual(len(svc.build_calls), 1)
         query = svc.build_calls[0]
@@ -727,7 +727,7 @@ class TestGroupStatsCommand(unittest.TestCase):
         self.assertIn("Alice: 50条", text)
         self.assertIn("Bob: 30条", text)
         self.assertIn("Carol: 10条", text)
-        self.assertFalse(event.call_llm)
+        self.assertTrue(event.call_llm)
 
     def test_build_error_text_passthrough(self):
         plugin = _make_plugin()
@@ -739,7 +739,7 @@ class TestGroupStatsCommand(unittest.TestCase):
         kind, text = results[0]
         self.assertEqual(kind, "plain")
         self.assertEqual(text, "统计数据查询失败，请稍后重试")
-        self.assertFalse(event.call_llm)
+        self.assertTrue(event.call_llm)
         self.assertEqual(svc.render_calls, [])  # build 失败不进渲染
 
     def test_unknown_exception_fallback(self):
@@ -756,7 +756,7 @@ class TestGroupStatsCommand(unittest.TestCase):
         kind, text = results[0]
         self.assertEqual(kind, "plain")
         self.assertEqual(text, "统计失败，请稍后重试")
-        self.assertFalse(event.call_llm)
+        self.assertTrue(event.call_llm)
         # 异常记日志（exc_info 不冒泡出 handler）
         self.assertTrue(any("群统计" in m for m in _STUB_LOGGER.records["error"]))
 

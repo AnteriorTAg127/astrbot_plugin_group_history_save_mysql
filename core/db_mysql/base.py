@@ -42,11 +42,13 @@ QUERY_TIMEOUT_SECONDS = 30.0
 DDL_TIMEOUT_SECONDS = 300.0
 
 # InnoDB 单索引键长上限；utf8mb4 每字符最多 4 字节。
-# image_records 唯一索引键为 (group_id VARCHAR(32), image_url 前缀)：
+# image_records 唯一索引键为 (group_id VARCHAR(32), image_url VARCHAR(700))：
 # 32*4 + 700*4 = 2928 字节 < 3072，留足余量兼容旧表/不同行格式。
+# 将列本身限制为 700 字符（而非 1024 列 + 700 前缀索引），可让唯一约束
+# 按完整 URL 精确判重，避免前 700 字符相同的不同 URL 被误判为重复。
 INNODB_MAX_KEY_BYTES = 3072
 UTF8MB4_MAX_BYTES_PER_CHAR = 4
-IMAGE_URL_UNIQUE_PREFIX = 700
+IMAGE_URL_MAX_LENGTH = 700
 
 
 class MySQLManagerBase:
@@ -232,10 +234,10 @@ class MySQLManagerBase:
                         group_id VARCHAR(32) NOT NULL,
                         sender_id VARCHAR(32) NOT NULL,
                         sender_name VARCHAR(128) NOT NULL DEFAULT '',
-                        image_url VARCHAR(1024) NOT NULL,
+                        image_url VARCHAR(700) NOT NULL,
                         INDEX idx_img_time (timestamp),
                         INDEX idx_img_group (group_id),
-                         UNIQUE INDEX uq_group_image_url (group_id, image_url(700))
+                        UNIQUE INDEX uq_group_image_url (group_id, image_url)
                     ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci
                 """,
                     timeout=DDL_TIMEOUT_SECONDS,
@@ -261,10 +263,11 @@ class MySQLManagerBase:
           旧表由早期版本建出时 CREATE TABLE IF NOT EXISTS 为 no-op，复合索引缺失
           导致按群查询全表扫描，先查 INFORMATION_SCHEMA.STATISTICS 再 ALTER）
         - 去重唯一约束：chat_history.(group_id, message_id) 与
-          image_records.(group_id, image_url(700)) 幂等补建；把旧库空 message_id
-          归一为 NULL（MySQL 唯一索引允许多个 NULL），再在事务内先清理存量
-          重复行、后 ADD UNIQUE INDEX；DDL 失败即整体回滚（数据不丢）并上抛，
-          避免先删数据后失败
+          image_records.(group_id, image_url) 幂等补建；把旧库空 message_id
+          归一为 NULL（MySQL 唯一索引允许多个 NULL），仅在列不可 NULL 时 MODIFY。
+          在影子表上完成去重与唯一索引建置，成功后原子 RENAME 切换；影子表
+          阶段失败只 DROP 影子表，原表数据不动（MySQL DDL 隐式提交，ROLLBACK
+          无法恢复已删行）
 
          列类型/普通索引等可降级步骤失败仅记录日志（warning/error）；
          唯一约束迁移必须成功，否则向上抛异常让 initialize() 走重试/放弃流程。
@@ -409,27 +412,35 @@ class MySQLManagerBase:
                                 f"[HistorySave] 表结构迁移 {table}.{index_name} 失败: {e}"
                             )
 
-                    # 去重唯一约束幂等补建：旧库只有普通索引，需先清理存量
-                    # (group_id, 去重键) 重复行再 ADD UNIQUE INDEX，否则 ALTER
-                    # 报 1062 失败；按 id 保留最早一条，避免破坏历史顺序。
-                    # 旧库空串 message_id 先归一为 NULL（不同空 id 消息各自保留），
-                    # 全部清理与 DDL 放在同一事务中：DDL 失败时 DELETE/UPDATE 一并
-                    # 回滚，绝不「先删数据、后报 warning」。
-                    # image_url 使用 700 字符前缀索引避免超出 InnoDB 3072B 键长
-                    # 上限（32*4 + 700*4 = 2928B）；去重 SQL 使用同一前缀表达式。
-                    await self._execute(
-                        cur,
-                        "ALTER TABLE chat_history MODIFY COLUMN message_id VARCHAR(64) NULL DEFAULT NULL",
-                        timeout=DDL_TIMEOUT_SECONDS,
-                    )
+                    # 去重唯一约束幂等补建：MySQL DDL 隐式提交且连接池
+                    # autocommit=True，一旦先删重复行再 ALTER 失败，ROLLBACK
+                    # 无法恢复已删数据。因此走「影子表预建 + 原子 RENAME」：
+                    #
+                    # 1. CREATE TABLE _hist_save_mig_<table> LIKE <table>
+                    #    复制原表结构与全部索引；
+                    # 2. 在影子表上 ALTER（message_id 允许 NULL / 归一空串 /
+                    #    删除重复行 / ADD UNIQUE INDEX），任一步失败只 DROP
+                    #    影子表，原表数据完全不动；
+                    # 3. RENAME TABLE <table> TO <old>, <shadow> TO <table>,
+                    #    DROP TABLE <old> 完成原子切换（MySQL 5.7+/8.0 多表
+                    #    RENAME 单条原子操作，失败自动回退且原表仍可读写）。
+                    #
+                    # 旧库空串 message_id 归一为 NULL（不同空 id 消息各自保留），
+                    # 仅当 INFORMATION_SCHEMA 显示列不可为 NULL 时才 MODIFY，
+                    # 避免每次启动无条件 ALTER 大表 / 要求 ALTER 权限。
+                    # image_url 唯一键为 700 字符前缀（32*4 + 700*4 = 2928B
+                    # < InnoDB 3072B）；影子表同步将 image_url 收窄至 700 字符，
+                    # 使唯一约束与去重 SQL 都按完整 URL 精确判重，避免仅前 700
+                    # 字符相同的不同 URL 被误判为重复。
                     unique_indexes = [
                         ("chat_history", "uq_group_message_id", "group_id, message_id"),
                         (
                             "image_records",
                             "uq_group_image_url",
-                            f"group_id, image_url({IMAGE_URL_UNIQUE_PREFIX})",
+                            "group_id, image_url",
                         ),
                     ]
+                    missing_indexes = []
                     for table, index_name, columns in unique_indexes:
                         await self._execute(
                             cur,
@@ -440,33 +451,75 @@ class MySQLManagerBase:
                             timeout=DDL_TIMEOUT_SECONDS,
                         )
                         row = await cur.fetchone()
-                        if row:
-                            continue
-                        dedup_expr = (
-                            "message_id"
-                            if table == "chat_history"
-                            else f"LEFT(image_url, {IMAGE_URL_UNIQUE_PREFIX})"
+                        if not row:
+                            missing_indexes.append((table, index_name, columns))
+                    for table, index_name, columns in missing_indexes:
+                        shadow_table = f"_hist_save_mig_{table}"
+                        old_table = f"_hist_save_old_{table}"
+                        # Table names are internal constants, never user input.
+                        await self._execute(
+                            cur,
+                            f"DROP TABLE IF EXISTS {shadow_table}",
+                            timeout=DDL_TIMEOUT_SECONDS,
                         )
-                        # MySQL DDL 会隐式提交：事务内完成 UPDATE/DELETE 后执行
-                        # ADD UNIQUE INDEX；DDL 失败则 ROLLBACK 数据变更并上抛，
-                        # 保证不出现「重复行已被删、索引却没建成」。
-                        await self._execute(cur, "START TRANSACTION")
+                        await self._execute(
+                            cur,
+                            f"CREATE TABLE {shadow_table} LIKE {table}",
+                            timeout=DDL_TIMEOUT_SECONDS,
+                        )
                         try:
                             if table == "chat_history":
+                                # Only change column nullability when the real
+                                # table still forbids NULL; avoids unconditional
+                                # ALTER on every startup.
                                 await self._execute(
                                     cur,
-                                    "UPDATE chat_history SET message_id = NULL"
+                                    "SELECT IS_NULLABLE FROM INFORMATION_SCHEMA.COLUMNS"
+                                    " WHERE TABLE_SCHEMA = DATABASE()"
+                                    " AND TABLE_NAME = 'chat_history'"
+                                    " AND COLUMN_NAME = 'message_id'",
+                                    timeout=DDL_TIMEOUT_SECONDS,
+                                )
+                                nullable_row = await cur.fetchone()
+                                if (
+                                    nullable_row
+                                    and str(nullable_row[0]).upper() != "YES"
+                                ):
+                                    await self._execute(
+                                        cur,
+                                        f"ALTER TABLE {shadow_table} MODIFY COLUMN"
+                                        " message_id VARCHAR(64) NULL DEFAULT NULL",
+                                        timeout=DDL_TIMEOUT_SECONDS,
+                                    )
+                                await self._execute(
+                                    cur,
+                                    f"UPDATE {shadow_table} SET message_id = NULL"
                                     " WHERE message_id = ''",
                                     timeout=DDL_TIMEOUT_SECONDS,
                                 )
-                            # 仅删除重复行（同 group_id + 非空去重键，id 更大的旧重复行）
+                            else:
+                                # image_url is VARCHAR(1024) but the unique key
+                                # only indexes a 700-char prefix.  Shorten the
+                                # column to 700 on the shadow table so rows
+                                # sharing a prefix are deduplicated by exact
+                                # URL, never misclassified as duplicates.
+                                await self._execute(
+                                    cur,
+                                    f"ALTER TABLE {shadow_table} MODIFY COLUMN"
+                                    f" image_url VARCHAR({IMAGE_URL_MAX_LENGTH}) NOT NULL",
+                                    timeout=DDL_TIMEOUT_SECONDS,
+                                )
+                            dedup_expr = (
+                                "message_id" if table == "chat_history" else "image_url"
+                            )
+                            # Prune duplicates only inside the shadow table.
                             await self._execute(
                                 cur,
-                                f"""DELETE d FROM {table} d
+                                f"""DELETE d FROM {shadow_table} d
                                     JOIN (
                                         SELECT group_id, {dedup_expr} AS dedup_key,
                                                MIN(id) AS keep_id
-                                        FROM {table}
+                                        FROM {shadow_table}
                                         WHERE {dedup_expr} IS NOT NULL AND {dedup_expr} <> ''
                                         GROUP BY group_id, dedup_key
                                         HAVING COUNT(*) > 1
@@ -477,28 +530,52 @@ class MySQLManagerBase:
                                 timeout=DDL_TIMEOUT_SECONDS,
                             )
                             removed = cur.rowcount
+                            await self._execute(
+                                cur,
+                                f"ALTER TABLE {shadow_table} ADD UNIQUE INDEX"
+                                f" {index_name} ({columns})",
+                                timeout=DDL_TIMEOUT_SECONDS,
+                            )
+                            # Atomic swap; original table stays intact until
+                            # this point. Drop stale backup from a prior run
+                            # first, then rename both tables in one statement.
+                            await self._execute(
+                                cur,
+                                f"DROP TABLE IF EXISTS {old_table}",
+                                timeout=DDL_TIMEOUT_SECONDS,
+                            )
+                            await self._execute(
+                                cur,
+                                f"RENAME TABLE {table} TO {old_table},"
+                                f" {shadow_table} TO {table}",
+                                timeout=DDL_TIMEOUT_SECONDS,
+                            )
+                            await self._execute(
+                                cur,
+                                f"DROP TABLE {old_table}",
+                                timeout=DDL_TIMEOUT_SECONDS,
+                            )
                             if removed:
                                 logger.warning(
                                     f"[HistorySave] 表结构迁移: {table} 清理 {removed} 条"
                                     f"存量重复行（保留每组最早一条）"
                                 )
-                            await self._execute(
-                                cur,
-                                f"ALTER TABLE {table} ADD UNIQUE INDEX {index_name} ({columns})",
-                                timeout=DDL_TIMEOUT_SECONDS,
+                            logger.info(
+                                f"[HistorySave] 表结构迁移: {table} 已新增唯一索引 {index_name}"
                             )
                         except Exception:
                             try:
-                                await self._execute(cur, "ROLLBACK")
-                            except Exception as rollback_err:
+                                await self._execute(
+                                    cur,
+                                    f"DROP TABLE IF EXISTS {shadow_table}",
+                                    timeout=DDL_TIMEOUT_SECONDS,
+                                )
+                            except Exception as cleanup_err:
                                 logger.error(
-                                    f"[HistorySave] 表结构迁移 {table}.{index_name}"
-                                    f" 回滚失败: {rollback_err}"
+                                    f"[HistorySave] 表结构迁移清理影子表"
+                                    f" {shadow_table} 失败: {cleanup_err}"
                                 )
                             raise
-                        logger.info(
-                            f"[HistorySave] 表结构迁移: {table} 已新增唯一索引 {index_name}"
-                        )
         except (aiomysql.MySQLError, TimeoutError, OSError) as e:
             logger.error(f"[HistorySave] 关键表结构迁移失败: {e}")
             raise

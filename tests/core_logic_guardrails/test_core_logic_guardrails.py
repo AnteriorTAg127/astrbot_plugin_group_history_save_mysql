@@ -38,6 +38,7 @@ def _install_astrbot_stubs():
     base = types.ModuleType("core.db_mysql.base")
     base.DDL_TIMEOUT_SECONDS = 300.0
     base.QUERY_TIMEOUT_SECONDS = 30.0
+    base.IMAGE_URL_MAX_LENGTH = 700
     core_pkg = types.ModuleType("core")
     core_pkg.__path__ = [str(ROOT / "core")]
     core_pkg.db_mysql = db_pkg
@@ -148,7 +149,9 @@ def _make_backfill(config, saver=None):
 
 
 class _FakeCursor:
-    def __init__(self, execute_result=0, rows=None, fail_on=None, warnings=None):
+    def __init__(
+        self, execute_result=0, rows=None, fail_on=None, warnings=None, row_map=None
+    ):
         self.execute_result = execute_result
         self.rows = rows if rows is not None else []
         self.fail_on = fail_on
@@ -156,6 +159,10 @@ class _FakeCursor:
         self.rowcount = 0
         self.warnings = warnings if warnings is not None else []
         self._pending_rows = self.rows
+        self.row_map = {
+            key: list(value) if isinstance(value, list) else value
+            for key, value in (row_map or {}).items()
+        }
 
     def cursor(self):
         return self
@@ -174,9 +181,26 @@ class _FakeCursor:
             self._pending_rows = self.warnings
         else:
             self._pending_rows = self.rows
+        if self.row_map:
+            self._row_map_result = None
+            # Most specific needle wins; each list entry is consumed once per
+            # matching execute so callers can script sequential probe results.
+            for needle, value in sorted(
+                self.row_map.items(), key=lambda item: -len(item[0])
+            ):
+                if needle in sql:
+                    if callable(value):
+                        self._row_map_result = value(sql, params)
+                    elif isinstance(value, list):
+                        self._row_map_result = value.pop(0) if value else None
+                    else:
+                        self._row_map_result = value
+                    break
         return self.execute_result
 
     async def fetchone(self):
+        if self.row_map:
+            return self._row_map_result
         return self._pending_rows[0] if self._pending_rows else None
 
     async def fetchall(self):
@@ -285,34 +309,44 @@ def test_create_tables_declares_unique_constraints():
     asyncio.run(base._create_tables())
     ddl = "\n".join(sql for sql, _ in cur.statements)
     assert "UNIQUE INDEX uq_group_message_id (group_id, message_id)" in ddl
-    assert (
-        f"UNIQUE INDEX uq_group_image_url"
-        f" (group_id, image_url({BASE.IMAGE_URL_UNIQUE_PREFIX}))"
-    ) in ddl
-    # utf8mb4: group_id VARCHAR(32) = 128B + prefix * 4 must fit InnoDB's 3072B limit
+    assert "UNIQUE INDEX uq_group_image_url (group_id, image_url)" in ddl
+    assert f"image_url VARCHAR({BASE.IMAGE_URL_MAX_LENGTH}) NOT NULL" in ddl
+    # utf8mb4: group_id VARCHAR(32) = 128B + image_url VARCHAR(700) = 2800B
+    # -> 2928B total, within InnoDB's 3072B key limit.
     key_bytes = 32 * BASE.UTF8MB4_MAX_BYTES_PER_CHAR + (
-        BASE.IMAGE_URL_UNIQUE_PREFIX * BASE.UTF8MB4_MAX_BYTES_PER_CHAR
+        BASE.IMAGE_URL_MAX_LENGTH * BASE.UTF8MB4_MAX_BYTES_PER_CHAR
     )
     assert key_bytes <= BASE.INNODB_MAX_KEY_BYTES
     assert "message_id VARCHAR(64) NULL DEFAULT NULL" in ddl
 
 
-def test_migrate_schema_failure_rolls_back_and_raises():
-    cur = _FakeCursor(rows=[], fail_on="ADD UNIQUE INDEX uq_group_image_url")
+def test_migrate_schema_unique_index_failure_keeps_original_tables():
+    cur = _FakeCursor(
+        rows=[],
+        fail_on="ALTER TABLE _hist_save_mig_image_records ADD UNIQUE INDEX",
+    )
     base = BASE.MySQLManagerBase.__new__(BASE.MySQLManagerBase)
     base.pool = _FakePool(cur)
     try:
         asyncio.run(base._migrate_schema())
     except RuntimeError as exc:
-        assert "ADD UNIQUE INDEX uq_group_image_url" in str(exc)
+        assert "ALTER TABLE _hist_save_mig_image_records ADD UNIQUE INDEX" in str(exc)
     else:
         raise AssertionError("migration DDL failure must propagate")
     sqls = [sql for sql, _ in cur.statements]
-    assert "START TRANSACTION" in sqls
-    assert "ROLLBACK" in sqls
-    assert sqls.index("ROLLBACK") > sqls.index(
-        next(s for s in sqls if "DELETE d FROM image_records" in s)
+    # chat_history migration succeeded and swapped already; the image_records
+    # failure happened before its RENAME, so its original table is untouched.
+    assert (
+        "RENAME TABLE image_records TO _hist_save_old_image_records,"
+        " _hist_save_mig_image_records TO image_records" not in sqls
     )
+    # All destructive work happens on a shadow table; original tables are only
+    # touched by atomic RENAME after the shadow unique index succeeds.
+    assert "CREATE TABLE _hist_save_mig_chat_history LIKE chat_history" in sqls
+    assert "CREATE TABLE _hist_save_mig_image_records LIKE image_records" in sqls
+    assert not any("DELETE d FROM image_records" in sql for sql in sqls)
+    assert not any("UPDATE chat_history SET message_id = NULL" in sql for sql in sqls)
+    assert "DROP TABLE IF EXISTS _hist_save_mig_image_records" in sqls
 
 
 def test_migrate_schema_normalizes_empty_message_id_to_null():
@@ -321,41 +355,116 @@ def test_migrate_schema_normalizes_empty_message_id_to_null():
     base.pool = _FakePool(cur)
     asyncio.run(base._migrate_schema())
     sqls = [sql for sql, _ in cur.statements]
-    assert "UPDATE chat_history SET message_id = NULL WHERE message_id = ''" in sqls
+    assert (
+        "UPDATE _hist_save_mig_chat_history SET message_id = NULL WHERE message_id = ''"
+        in sqls
+    )
+    assert (
+        "ALTER TABLE _hist_save_mig_image_records MODIFY COLUMN"
+        " image_url VARCHAR(700) NOT NULL" in sqls
+    )
     assert any(
-        "LEFT(image_url, 700)" in sql and "DELETE d FROM image_records" in sql
+        "SELECT group_id, image_url AS dedup_key" in sql
+        and "DELETE d FROM _hist_save_mig_image_records" in sql
         for sql in sqls
     )
+    assert not any("LEFT(image_url" in sql for sql in sqls)
 
 
-def test_migrate_schema_deduplicates_before_unique_index():
+def test_migrate_schema_shadow_table_dedup_and_atomic_swap():
     cur = _FakeCursor(rows=[])
     base = BASE.MySQLManagerBase.__new__(BASE.MySQLManagerBase)
     base.pool = _FakePool(cur)
-    base._execute = BASE.MySQLManagerBase._execute.__get__(base)
     asyncio.run(base._migrate_schema())
     sqls = [sql for sql, _ in cur.statements]
     assert any(
-        "DELETE d FROM chat_history d" in sql and "MIN(id)" in sql for sql in sqls
-    )
-    assert any(
-        "DELETE d FROM image_records d" in sql and "MIN(id)" in sql for sql in sqls
-    )
-    assert any(
-        "ALTER TABLE chat_history ADD UNIQUE INDEX uq_group_message_id" in sql
+        "DELETE d FROM _hist_save_mig_chat_history d" in sql and "MIN(id)" in sql
         for sql in sqls
     )
     assert any(
-        "ALTER TABLE image_records ADD UNIQUE INDEX uq_group_image_url" in sql
+        "DELETE d FROM _hist_save_mig_image_records d" in sql and "MIN(id)" in sql
         for sql in sqls
     )
-    # Duplicate cleanup must precede the unique index creation for each table
-    assert sqls.index(
-        next(s for s in sqls if "DELETE d FROM chat_history" in s)
-    ) < sqls.index(next(s for s in sqls if "ADD UNIQUE INDEX uq_group_message_id" in s))
-    assert sqls.index(
-        next(s for s in sqls if "DELETE d FROM image_records" in s)
-    ) < sqls.index(next(s for s in sqls if "ADD UNIQUE INDEX uq_group_image_url" in s))
+    assert any(
+        "ALTER TABLE _hist_save_mig_chat_history ADD UNIQUE INDEX uq_group_message_id"
+        in sql
+        for sql in sqls
+    )
+    assert any(
+        "ALTER TABLE _hist_save_mig_image_records ADD UNIQUE INDEX uq_group_image_url"
+        in sql
+        for sql in sqls
+    )
+    assert (
+        "RENAME TABLE chat_history TO _hist_save_old_chat_history,"
+        " _hist_save_mig_chat_history TO chat_history" in sqls
+    )
+    assert (
+        "RENAME TABLE image_records TO _hist_save_old_image_records,"
+        " _hist_save_mig_image_records TO image_records" in sqls
+    )
+    for table, index_name in (
+        ("chat_history", "uq_group_message_id"),
+        ("image_records", "uq_group_image_url"),
+    ):
+        shadow = f"_hist_save_mig_{table}"
+        assert (
+            sqls.index(next(s for s in sqls if f"DELETE d FROM {shadow}" in s))
+            < sqls.index(
+                next(
+                    s
+                    for s in sqls
+                    if f"ALTER TABLE {shadow} ADD UNIQUE INDEX {index_name}" in s
+                )
+            )
+            < sqls.index(
+                next(
+                    s
+                    for s in sqls
+                    if f"RENAME TABLE {table} TO _hist_save_old_{table}" in s
+                )
+            )
+        )
+
+
+def test_migrate_schema_skips_alter_when_message_id_already_nullable():
+    cur = _FakeCursor(
+        row_map={
+            "SELECT IS_NULLABLE": ("YES",),
+            "SELECT DATA_TYPE": [("varchar",)] * 7 + [("YES",), ("YES",)],
+            "INFORMATION_SCHEMA.STATISTICS": (
+                lambda sql, params: (
+                    (params[1],)
+                    if params[1] in ("uq_group_message_id", "uq_group_image_url")
+                    else None
+                )
+            ),
+        }
+    )
+    base = BASE.MySQLManagerBase.__new__(BASE.MySQLManagerBase)
+    base.pool = _FakePool(cur)
+    asyncio.run(base._migrate_schema())
+    sqls = [sql for sql, _ in cur.statements]
+    assert not any("MODIFY COLUMN message_id" in sql for sql in sqls)
+    assert not any("RENAME TABLE" in sql for sql in sqls)
+
+
+def test_migrate_schema_alters_message_id_only_when_not_nullable():
+    cur = _FakeCursor(
+        row_map={
+            "SELECT IS_NULLABLE": ("NO",),
+            "SELECT DATA_TYPE": [("varchar",)] * 7 + [("YES",), ("YES",)],
+            "INFORMATION_SCHEMA.STATISTICS": lambda sql, params: None,
+        }
+    )
+    base = BASE.MySQLManagerBase.__new__(BASE.MySQLManagerBase)
+    base.pool = _FakePool(cur)
+    asyncio.run(base._migrate_schema())
+    sqls = [sql for sql, _ in cur.statements]
+    assert (
+        "ALTER TABLE _hist_save_mig_chat_history MODIFY COLUMN"
+        " message_id VARCHAR(64) NULL DEFAULT NULL" in sqls
+    )
 
 
 def test_migrate_schema_skips_existing_unique_indexes():
@@ -498,7 +607,7 @@ def test_backfill_existing_id_query_failure_does_not_stamp_group():
         await asyncio.gather(*tasks, return_exceptions=True)
 
     asyncio.run(run_then_wait())
-    assert "12345" in bf._backfilled_groups
+    assert "12345" not in bf._backfilled_groups
 
 
 def test_backfill_task_creation_failure_does_not_stamp_group():
@@ -594,6 +703,20 @@ def test_insert_image_record_is_idempotent():
     )
     assert ok is True
     assert "INSERT IGNORE INTO image_records" in cur.statements[0][0]
+
+
+def test_insert_image_record_skips_overlong_url():
+    cur = _FakeCursor()
+    db = _make_db_mixin(IMAGES.ImagesMixin, cur)
+    ok = asyncio.run(
+        db.insert_image_record(
+            group_id="12345",
+            sender_id="999",
+            image_url="https://example.test/" + "a" * 700,
+        )
+    )
+    assert ok is False
+    assert cur.statements == []
 
 
 def test_dedup_queries_fail_closed():
