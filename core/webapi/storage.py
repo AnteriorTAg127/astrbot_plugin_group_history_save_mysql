@@ -291,6 +291,8 @@ class StorageMixin:
         use a compare-and-set condition.
         """
         payload = await request.json(default={})
+        if not isinstance(payload, dict):
+            return error_response("请求体必须为 JSON 对象", status_code=400)
         try:
             time_start = _normalize_sanitize_time(payload.get("time_start"), "开始时间")
             time_end = _normalize_sanitize_time(payload.get("time_end"), "结束时间")

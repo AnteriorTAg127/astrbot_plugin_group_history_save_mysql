@@ -167,8 +167,9 @@ class PluginBootstrap:
                 )
                 if mysql_ok:
                     self.saver.set_initialized()
-                    # 先补录初始化窗口内缓冲的消息，再启动定时清理
+                    # 先补录初始化窗口内缓冲的消息，再启动定时清理与失败缓冲重试
                     await self.saver.flush_pending()
+                    self.saver.start_pending_retry()
                     await self.cleaner.start()
                     # 启动总结清理调度器（失败仅记日志，不阻断插件启动）
                     try:
@@ -219,6 +220,7 @@ class PluginBootstrap:
             if attempt >= MAX_INIT_ATTEMPTS:
                 # 明确记录被丢弃的缓冲消息条数，避免静默丢失无迹可查（F6）
                 dropped = self.saver.mark_gave_up()
+                await self.saver.stop_pending_retry()
                 logger.error(
                     f"[HistorySave] MySQL 连续 {attempt} 次连接失败，停止重试，"
                     f"消息存储功能已停用，同时丢弃启动窗口缓冲消息 {dropped} 条。"
@@ -238,6 +240,7 @@ class PluginBootstrap:
 
     async def shutdown(self) -> None:
         """插件卸载/停用时清理资源（原 main.terminate 函数体，LIFO 停机）。"""
+        await self.saver.stop_pending_retry()
         # v0.7.0 对外公共 API 先注销：插件开始终止后，调用方（含持有旧函数
         # 引用的插件）的对外查询立即抛 PublicAPIError，而非访问已关闭连接池
         # 静默失败（详见 PUBLIC_API.md FAQ）；MySQL 与查询日志存储一并注销
