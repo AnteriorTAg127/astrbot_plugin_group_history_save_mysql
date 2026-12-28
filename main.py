@@ -61,7 +61,7 @@ class GroupHistoryPlugin(Star):
         """异步初始化：连接数据库、启动定时任务（委托 bootstrap 后台执行）。"""
         await self.bootstrap.initialize()
         self._init_task = self.bootstrap._init_task
-        # Publish the v4.30.5 cross-plugin service after bootstrap succeeds.
+        # Publish the v4.30.4+ cross-plugin service after bootstrap succeeds.
         # The host invalidates service handles on unload/reload; terminate()
         # therefore only shuts down bootstrap and leaves valid handles intact.
         service_registry = getattr(self.context, "service", None)

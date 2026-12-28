@@ -1,4 +1,4 @@
-"""Implementation of the v4.30.5 ``history-query`` plugin service.
+"""Implementation of the v4.30.4+ ``history-query`` plugin service.
 
 Delegates to ``core.public_api`` so the standard service and the legacy
 module-import API share one validation, query, and audit-log path.

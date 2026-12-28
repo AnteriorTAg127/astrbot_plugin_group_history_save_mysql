@@ -1,4 +1,4 @@
-"""AstrBot v4.30.5+ plugin service contract for chat history queries.
+"""AstrBot v4.30.4+ plugin service contract for chat history queries.
 
 Consumer plugin ID: ``anteriortag127/astrbot_plugin_group_history_save_mysql``
 Service ID: ``history-query``
@@ -7,7 +7,7 @@ The contract exposes only JSON-serializable data, matching the legacy
 ``core.public_api`` functions. Import ``PublicAPIError`` from here or from
 ``core.public_api`` to handle controlled errors raised by both interfaces.
 
-``@service_contract`` only exists on AstrBot >= 4.30.5 (as declared by the
+``@service_contract`` only exists on AstrBot >= 4.30.4 (as declared by the
 official plugin-services guide). Older hosts follow ``metadata.yaml``'s
 ``astrbot_version: ">=4.16"`` and load this module without it: the Protocol
 is defined normally, and on newer hosts the host decorator is applied once

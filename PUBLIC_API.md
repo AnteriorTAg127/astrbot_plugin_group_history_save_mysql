@@ -17,7 +17,7 @@
 >   500 字符以内、page 控制在 1000 以内
 > - `caller` 标识为调用方**自报**，可被伪造，查询日志中的调用方仅作参考，不构成安全审计依据
 
-### 1.1 标准插件间服务（AstrBot >= 4.30.5，推荐）
+### 1.1 标准插件间服务（AstrBot >= 4.30.4，推荐）
 
 仅当宿主支持 `astrbot.api.star.service_contract` / `ctx.service` 时，本插件在 `initialize()` 中通过
 `ctx.service.provide()` 发布 `history-query` 服务；旧版宿主不导入新版符号，按 `metadata.yaml` 的
@@ -26,9 +26,10 @@
 - `plugin_id`: `anteriortag127/astrbot_plugin_group_history_save_mysql`
 - `service_id`: `history-query`
 - 契约与类型存根：`service_protocol.py` / `contract/history-query/__init__.pyi`
+  （消费方可将存根拷至自身的 `typings/history_query/__init__.pyi`，再按下方示例导入）
 
 > `ServiceUnavailableError`、`ServiceRequirement`、`requires_services` 与 `service_contract`
-> 均为 AstrBot >= 4.30.5 的符号；旧版宿主（< 4.30.5）不要导入它们，直接使用 §1.2 旧模块导入。
+> 均为 AstrBot >= 4.30.4 的符号；旧版宿主（< 4.30.4）不要导入它们，直接使用 §1.2 旧模块导入。
 > 本插件自身的 `service_protocol.py` / `service_impl.py` 对旧版宿主无硬依赖，不会因缺少这些符号而加载失败。
 
 按需调用（`require`）：
@@ -39,7 +40,7 @@ from typing import TYPE_CHECKING, cast
 from astrbot.api.star import ServiceUnavailableError
 
 if TYPE_CHECKING:
-    from contract.history-query import HistoryQueryService
+    from history_query import HistoryQueryService  # pyright: ignore[reportMissingModuleSource]
 
 try:
     service = cast(
@@ -356,7 +357,7 @@ A：查询日志只记录**经本对外接口**发起的查询，Web 面板自�
 | 版本 | 说明 |
 |------|------|
 | v0.8.1+ | 标准服务兼容按需装饰：宿主无 `service_contract` 时跳过注册，满足 `metadata.yaml` 的 `astrbot_version: ">=4.16"` |
-| v0.8.1+ | 新增 AstrBot v4.30.5 标准插件间服务 `history-query`（契约 `service_protocol.py`、存根 `contract/history-query/__init__.pyi`、实现委托 `core.public_api`）；保留旧模块导入方式 |
+| v0.8.1+ | 新增 AstrBot v4.30.4+ 标准插件间服务 `history-query`（契约 `service_protocol.py`、存根 `contract/history-query/__init__.pyi`、消费方存根 `typings/history_query/__init__.pyi`、实现委托 `core.public_api`）；保留旧模块导入方式 |
 | v0.7.0 | 新增 `query_records` / `PublicAPIError` / `register_mysql_manager`；查询日志存内置 SQLite（config.db 的 query_log 表）+ Web「查询日志」tab + 保留天数可配置 |
 | v0.7.0 | 新增 `count_messages` 消息统计接口（群总计 + 批量人统计，GROUP BY 聚合，支持高并发） |
 
@@ -364,7 +365,7 @@ A：查询日志只记录**经本对外接口**发起的查询，Web 面板自�
 
 | 项目 | 标准服务 `history-query` | 旧 `core.public_api` 导入 |
 |------|--------------------------|---------------------------|
-| 适用宿主 | AstrBot >= 4.30.5 | AstrBot >= 4.16（`metadata.yaml` 声明的全部版本） |
+| 适用宿主 | AstrBot >= 4.30.4 | AstrBot >= 4.16（`metadata.yaml` 声明的全部版本） |
 | 获取方式 | `ctx.service.require(...)` / `attach()`，或 `metadata.yaml` 声明依赖 | `from data.plugins.astrbot_plugin_group_history_save_mysql.core.public_api import query_records, count_messages` |
 | 参数 / 返回值 | 仅 JSON 可序列化纯数据；不含 `caller` / `mgr` / `log_mgr` 内部参数 | 支持 `caller`、`mgr`、`log_mgr` 等可选注入参数 |
 | 异常 | `PublicAPIError`（可从 `service_protocol` 或 `core.public_api` 导入）；`ServiceUnavailableError` 由宿主抛出 | `PublicAPIError` |
@@ -378,8 +379,8 @@ A：查询日志只记录**经本对外接口**发起的查询，Web 面板自�
 
 | AstrBot 版本 | 插件加载 | `ctx.service` / `@service_contract` | 消费方调用方式 |
 |--------------|----------|-------------------------------------|----------------|
-| 4.16 – 4.30.4 | 正常 | 不存在；跳过服务发布 | 仅旧模块导入 `core.public_api`；不要导入新版 `astrbot.api.star` 服务符号 |
-| >= 4.30.5 | 正常 | 宿主提供并验证契约，发布 `history-query` | 推荐 `ctx.service.require()` / `attach()`；旧模块导入仍可用 |
+| 4.16 – 4.30.3 | 正常 | 不存在；跳过服务发布 | 仅旧模块导入 `core.public_api`；不要导入新版 `astrbot.api.star` 服务符号 |
+| >= 4.30.4 | 正常 | 宿主提供并验证契约，发布 `history-query` | 推荐 `ctx.service.require()` / `attach()`；旧模块导入仍可用 |
 
 兼容策略：`service_protocol.py` 仅定义 Protocol 与 `SERVICE_ID = "history-query"`，在宿主提供
 `service_contract` 时调用宿主的 `@service_contract(SERVICE_ID)` 施加等价校验并写入
