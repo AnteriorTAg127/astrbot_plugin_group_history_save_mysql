@@ -10,6 +10,8 @@ from datetime import datetime
 from pathlib import Path
 from unittest.mock import patch
 
+import pytest
+
 ROOT = Path(__file__).resolve().parents[2]
 if str(ROOT) not in sys.path:
     sys.path.insert(0, str(ROOT))
@@ -97,6 +99,15 @@ CHAT_HISTORY = _load_module(
 IMAGES = _load_module("core.db_mysql.images", "db_mysql/images.py", _STUBS)
 STATS_SERVICE = _load_module("core.stats.service", "stats/service.py", _STUBS)
 STATS_SCHEDULER = _load_module("core.stats.scheduler", "stats/scheduler.py", _STUBS)
+
+
+@pytest.fixture(autouse=True)
+def _isolate_core_module_state():
+    """Keep module-level mutable state from leaking across test files."""
+    saved_modules = dict(sys.modules)
+    yield
+    sys.modules.clear()
+    sys.modules.update(saved_modules)
 
 
 class _FakeEvent:
