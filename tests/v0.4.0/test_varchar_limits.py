@@ -36,6 +36,10 @@ class _FakeCursor:
     async def execute(self, sql, params=None):
         self.executed.append((sql, tuple(params or ())))
 
+    async def fetchall(self):
+        # INSERT IGNORE is followed by SHOW WARNINGS in the write path.
+        return []
+
 
 class _FakeConnection:
     def __init__(self, cur: _FakeCursor) -> None:
@@ -94,7 +98,7 @@ class TestVarcharLengthProtection(unittest.TestCase):
         )
         self.assertTrue(ok)
         sql, params = cur.executed[0]
-        self.assertIn("INSERT INTO chat_history", sql)
+        self.assertIn("INSERT IGNORE INTO chat_history", sql)
         self.assertEqual(
             params[1:],
             (
@@ -122,7 +126,7 @@ class TestVarcharLengthProtection(unittest.TestCase):
         )
         self.assertTrue(ok)
         sql, params = cur.executed[0]
-        self.assertIn("INSERT INTO image_records", sql)
+        self.assertIn("INSERT IGNORE INTO image_records", sql)
         self.assertEqual(
             params[1:],
             ("g" * 32, "s" * 32, "n" * 128, "https://example.com/img.png"),
