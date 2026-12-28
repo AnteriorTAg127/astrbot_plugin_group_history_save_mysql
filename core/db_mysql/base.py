@@ -417,21 +417,27 @@ class MySQLManagerBase:
                     # 无法恢复已删数据。因此走「影子表预建 + 原子 RENAME」：
                     #
                     # 1. CREATE TABLE _hist_save_mig_<table> LIKE <table>
-                    #    复制原表结构与全部索引；
-                    # 2. 在影子表上 ALTER（message_id 允许 NULL / 归一空串 /
-                    #    删除重复行 / ADD UNIQUE INDEX），任一步失败只 DROP
-                    #    影子表，原表数据完全不动；
-                    # 3. RENAME TABLE <table> TO <old>, <shadow> TO <table>,
+                    #    复制原表结构与全部索引，再 INSERT INTO shadow SELECT *
+                    #    FROM <table> 复制全部行（列顺序与显式 id 值保留，
+                    #    AUTO_INCREMENT 随插入自动推进到 max(id)+1）；
+                    # 2. 在影子表上 ALTER / 清理超长 URL / 归一空串 / 删除重复行 /
+                    #    ADD UNIQUE INDEX，任一步失败只 DROP 影子表，原表数据
+                    #    完全不动；
+                    # 3. RENAME 前比对源表与影子表行数及去重后预期行数，任一
+                    #    不符保留原表并上抛；
+                    # 4. RENAME TABLE <table> TO <old>, <shadow> TO <table>,
                     #    DROP TABLE <old> 完成原子切换（MySQL 5.7+/8.0 多表
                     #    RENAME 单条原子操作，失败自动回退且原表仍可读写）。
                     #
                     # 旧库空串 message_id 归一为 NULL（不同空 id 消息各自保留），
                     # 仅当 INFORMATION_SCHEMA 显示列不可为 NULL 时才 MODIFY，
                     # 避免每次启动无条件 ALTER 大表 / 要求 ALTER 权限。
-                    # image_url 唯一键为 700 字符前缀（32*4 + 700*4 = 2928B
-                    # < InnoDB 3072B）；影子表同步将 image_url 收窄至 700 字符，
-                    # 使唯一约束与去重 SQL 都按完整 URL 精确判重，避免仅前 700
-                    # 字符相同的不同 URL 被误判为重复。
+                    # image_url 唯一键为 (group_id, image_url) 完整列
+                    # （32*4 + 700*4 = 2928B < InnoDB 3072B）；除检查索引是否
+                    # 存在外，还检查 SUB_PART 与列长度，跑过旧前缀索引版本的库
+                    # 同样会走影子表收窄。超 700 字符的历史 URL 在 MODIFY 前
+                    # 显式删除并告警，避免 strict 模式 1265 中断迁移或非 strict
+                    # 静默截断历史链接。
                     unique_indexes = [
                         ("chat_history", "uq_group_message_id", "group_id, message_id"),
                         (
@@ -444,16 +450,63 @@ class MySQLManagerBase:
                     for table, index_name, columns in unique_indexes:
                         await self._execute(
                             cur,
-                            "SELECT INDEX_NAME FROM INFORMATION_SCHEMA.STATISTICS"
+                            "SELECT INDEX_NAME, SUB_PART FROM INFORMATION_SCHEMA.STATISTICS"
                             " WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = %s AND INDEX_NAME = %s"
-                            " LIMIT 1",
+                            " AND SEQ_IN_INDEX = 2 LIMIT 1",
                             (table, index_name),
                             timeout=DDL_TIMEOUT_SECONDS,
                         )
                         row = await cur.fetchone()
-                        if not row:
-                            missing_indexes.append((table, index_name, columns))
-                    for table, index_name, columns in missing_indexes:
+                        index_exists = bool(row)
+                        sub_part = None
+                        if row and len(row) > 1 and row[1] is not None:
+                            text = str(row[1])
+                            if text.isdigit():
+                                sub_part = int(text)
+                        column_name = (
+                            "message_id" if table == "chat_history" else "image_url"
+                        )
+                        await self._execute(
+                            cur,
+                            "SELECT IS_NULLABLE, CHARACTER_MAXIMUM_LENGTH"
+                            " FROM INFORMATION_SCHEMA.COLUMNS"
+                            " WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = %s"
+                            " AND COLUMN_NAME = %s",
+                            (table, column_name),
+                            timeout=DDL_TIMEOUT_SECONDS,
+                        )
+                        col_row = await cur.fetchone()
+                        not_nullable = bool(
+                            col_row
+                            and col_row[0] is not None
+                            and str(col_row[0]).upper() == "NO"
+                        )
+                        char_len = None
+                        if col_row and len(col_row) > 1 and col_row[1] is not None:
+                            text = str(col_row[1])
+                            if text.isdigit():
+                                char_len = int(text)
+                        needs_migration = not index_exists
+                        if table == "chat_history":
+                            if not_nullable:
+                                needs_migration = True
+                        else:
+                            if sub_part is not None or (
+                                char_len is not None
+                                and char_len != IMAGE_URL_MAX_LENGTH
+                            ):
+                                needs_migration = True
+                        if needs_migration:
+                            missing_indexes.append(
+                                (table, index_name, columns, index_exists, char_len)
+                            )
+                    for (
+                        table,
+                        index_name,
+                        columns,
+                        had_index,
+                        char_len,
+                    ) in missing_indexes:
                         shadow_table = f"_hist_save_mig_{table}"
                         old_table = f"_hist_save_old_{table}"
                         # Table names are internal constants, never user input.
@@ -468,6 +521,31 @@ class MySQLManagerBase:
                             timeout=DDL_TIMEOUT_SECONDS,
                         )
                         try:
+                            await self._execute(
+                                cur,
+                                f"INSERT INTO {shadow_table} SELECT * FROM {table}",
+                                timeout=DDL_TIMEOUT_SECONDS,
+                            )
+                            await self._execute(
+                                cur,
+                                f"SELECT COUNT(*) FROM {table}",
+                                timeout=DDL_TIMEOUT_SECONDS,
+                            )
+                            source_row = await cur.fetchone()
+                            source_count = int(source_row[0]) if source_row else 0
+                            await self._execute(
+                                cur,
+                                f"SELECT COUNT(*) FROM {shadow_table}",
+                                timeout=DDL_TIMEOUT_SECONDS,
+                            )
+                            copied_row = await cur.fetchone()
+                            copied_count = int(copied_row[0]) if copied_row else 0
+                            if copied_count != source_count:
+                                raise RuntimeError(
+                                    f"[HistorySave] 表结构迁移 {table} 影子表复制行数不符:"
+                                    f" 源表 {source_count}, 影子表 {copied_count}，已保留原表"
+                                )
+                            long_removed = 0
                             if table == "chat_history":
                                 # Only change column nullability when the real
                                 # table still forbids NULL; avoids unconditional
@@ -498,17 +576,49 @@ class MySQLManagerBase:
                                     timeout=DDL_TIMEOUT_SECONDS,
                                 )
                             else:
-                                # image_url is VARCHAR(1024) but the unique key
-                                # only indexes a 700-char prefix.  Shorten the
-                                # column to 700 on the shadow table so rows
-                                # sharing a prefix are deduplicated by exact
-                                # URL, never misclassified as duplicates.
-                                await self._execute(
-                                    cur,
-                                    f"ALTER TABLE {shadow_table} MODIFY COLUMN"
-                                    f" image_url VARCHAR({IMAGE_URL_MAX_LENGTH}) NOT NULL",
-                                    timeout=DDL_TIMEOUT_SECONDS,
-                                )
+                                # Old databases may store image_url VARCHAR(1024)
+                                # with a 700-char prefix unique key.  Shorten to
+                                # 700 on the shadow table so the unique key
+                                # deduplicates exact URLs, never prefixes.
+                                if char_len is None or char_len != IMAGE_URL_MAX_LENGTH:
+                                    await self._execute(
+                                        cur,
+                                        "SELECT COUNT(*) FROM"
+                                        f" {shadow_table}"
+                                        " WHERE CHAR_LENGTH(image_url) > %s",
+                                        (IMAGE_URL_MAX_LENGTH,),
+                                        timeout=DDL_TIMEOUT_SECONDS,
+                                    )
+                                    long_row = await cur.fetchone()
+                                    long_count = int(long_row[0]) if long_row else 0
+                                    if long_count:
+                                        logger.warning(
+                                            f"[HistorySave] 表结构迁移: {table} 有"
+                                            f" {long_count} 条 image_url 超过"
+                                            f" {IMAGE_URL_MAX_LENGTH} 字符的历史记录，"
+                                            "将跳过这些图片行（避免 strict 模式截断报错）"
+                                        )
+                                        await self._execute(
+                                            cur,
+                                            f"DELETE FROM {shadow_table}"
+                                            " WHERE CHAR_LENGTH(image_url) > %s",
+                                            (IMAGE_URL_MAX_LENGTH,),
+                                            timeout=DDL_TIMEOUT_SECONDS,
+                                        )
+                                        long_removed = cur.rowcount
+                                    await self._execute(
+                                        cur,
+                                        f"ALTER TABLE {shadow_table} MODIFY COLUMN"
+                                        f" image_url VARCHAR({IMAGE_URL_MAX_LENGTH}) NOT NULL",
+                                        timeout=DDL_TIMEOUT_SECONDS,
+                                    )
+                                if had_index:
+                                    await self._execute(
+                                        cur,
+                                        f"ALTER TABLE {shadow_table} DROP INDEX"
+                                        f" {index_name}",
+                                        timeout=DDL_TIMEOUT_SECONDS,
+                                    )
                             dedup_expr = (
                                 "message_id" if table == "chat_history" else "image_url"
                             )
@@ -525,7 +635,7 @@ class MySQLManagerBase:
                                         HAVING COUNT(*) > 1
                                     ) dup
                                       ON d.group_id = dup.group_id
-                                     AND {dedup_expr} = dup.dedup_key
+                                     AND d.{dedup_expr} = dup.dedup_key
                                       AND d.id > dup.keep_id""",
                                 timeout=DDL_TIMEOUT_SECONDS,
                             )
@@ -536,6 +646,30 @@ class MySQLManagerBase:
                                 f" {index_name} ({columns})",
                                 timeout=DDL_TIMEOUT_SECONDS,
                             )
+                            # Fail closed before RENAME: never swap in an empty
+                            # or partially populated shadow table.
+                            await self._execute(
+                                cur,
+                                f"SELECT COUNT(*) FROM {shadow_table}",
+                                timeout=DDL_TIMEOUT_SECONDS,
+                            )
+                            shadow_row = await cur.fetchone()
+                            shadow_count = int(shadow_row[0]) if shadow_row else 0
+                            expected_count = source_count - long_removed - removed
+                            if shadow_count != expected_count or (
+                                source_count > 0 and shadow_count == 0
+                            ):
+                                raise RuntimeError(
+                                    f"[HistorySave] 表结构迁移 {table} 行数校验失败:"
+                                    f" 源表 {source_count}, 超长跳过 {long_removed},"
+                                    f" 重复清理 {removed}, 预期 {expected_count},"
+                                    f" 影子表 {shadow_count}，已保留原表"
+                                )
+                            if long_removed:
+                                logger.warning(
+                                    f"[HistorySave] 表结构迁移: {table} 已跳过"
+                                    f" {long_removed} 条超长 image_url 历史行"
+                                )
                             # Atomic swap; original table stays intact until
                             # this point. Drop stale backup from a prior run
                             # first, then rename both tables in one statement.

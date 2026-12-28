@@ -225,6 +225,207 @@ class _FakeCursor:
         return self._pending_rows
 
 
+class _MigrationCursor:
+    """In-memory MySQL-like shadow migration cursor with real row semantics.
+
+    Models two tables (chat_history, image_records) with row lists, tracks
+    INSERT INTO shadow SELECT *, dedup DELETE, long-URL cleanup, COUNT(*),
+    and RENAME/DROP so migration tests verify actual row survival instead
+    of only matching SQL strings.
+    """
+
+    def __init__(
+        self,
+        chat_rows=None,
+        image_rows=None,
+        *,
+        image_url_length: int = 1024,
+        chat_nullable: bool = False,
+        unique_prefix: int | None = None,
+        fail_on=None,
+        shadow_copy_loss: bool = False,
+        migrated: bool = False,
+    ):
+        self.tables = {
+            "chat_history": [list(r) for r in (chat_rows or [])],
+            "image_records": [list(r) for r in (image_rows or [])],
+        }
+        self.image_url_length = (
+            BASE.IMAGE_URL_MAX_LENGTH if migrated else image_url_length
+        )
+        self.chat_nullable = chat_nullable
+        self.unique_prefix = unique_prefix
+        self.migrated = migrated
+        self.fail_on = fail_on
+        self.shadow_copy_loss = shadow_copy_loss
+        self.statements = []
+        self.rowcount = 0
+        self._pending = None
+        self._current_sql = ""
+        # (group_id, message_id) / (group_id, image_url) with NULL allowed
+        self._unique = {
+            "chat_history": set(),
+            "image_records": set(),
+        }
+
+    def cursor(self):
+        return self
+
+    async def __aenter__(self):
+        return self
+
+    async def __aexit__(self, *args):
+        return False
+
+    def _existing_unique(self, table: str) -> bool:
+        if table == "chat_history":
+            return self.chat_nullable
+        return self.migrated
+
+    async def execute(self, sql, params=None):
+        if self.fail_on and self.fail_on in sql:
+            raise RuntimeError(f"simulated failure on {self.fail_on}")
+        self.statements.append((sql, params))
+        self.rowcount = 0
+        self._pending = None
+        self._current_sql = sql
+        s = " ".join(sql.split())
+        if s.startswith("SELECT DATA_TYPE FROM INFORMATION_SCHEMA.COLUMNS"):
+            self._pending = [("varchar",)]
+            return
+        if s.startswith("SELECT IS_NULLABLE, CHARACTER_MAXIMUM_LENGTH"):
+            table = params[0]
+            if table == "chat_history":
+                self._pending = [("YES" if self.chat_nullable else "NO", 64)]
+            else:
+                self._pending = [("YES", self.image_url_length)]
+            return
+        if s.startswith("SELECT INDEX_NAME, SUB_PART"):
+            table = params[0]
+            index_name = params[1]
+            if index_name == "uq_group_image_url" and self.unique_prefix is not None:
+                self._pending = [(index_name, self.unique_prefix)]
+                return
+            if self._existing_unique(table):
+                self._pending = [
+                    (
+                        index_name,
+                        None,
+                    )
+                ]
+            return
+        if s.startswith("SELECT INDEX_NAME FROM INFORMATION_SCHEMA.STATISTICS"):
+            self._pending = [("idx",)]
+            return
+        if s.startswith("SELECT IS_NULLABLE FROM INFORMATION_SCHEMA.COLUMNS"):
+            self._pending = [("YES" if self.chat_nullable else "NO",)]
+            return
+        if s.startswith("CREATE TABLE _hist_save_mig_"):
+            shadow = s.split()[2]
+            self.tables[shadow] = []
+            return
+        if s.startswith("INSERT INTO _hist_save_mig_"):
+            shadow = s.split()[2]
+            source = s.split(" FROM ", 1)[1]
+            self.tables[shadow] = [] if self.shadow_copy_loss else list(self.tables[source])
+            self.rowcount = len(self.tables[shadow])
+            return
+        if s.startswith("UPDATE _hist_save_mig_chat_history SET message_id = NULL"):
+            rows = self.tables["_hist_save_mig_chat_history"]
+            for row in rows:
+                if row[7] == "":
+                    row[7] = None
+            return
+        if s.startswith("SELECT COUNT(*) FROM _hist_save_mig_") and "CHAR_LENGTH" in s:
+            shadow = s.split()[3]
+            self._pending = [(sum(1 for r in self.tables[shadow] if len(r[5]) > params[0]),)]
+            return
+        if s.startswith("DELETE FROM _hist_save_mig_") and "CHAR_LENGTH" in s:
+            shadow = s.split()[2]
+            kept = [r for r in self.tables[shadow] if len(r[5]) <= params[0]]
+            self.long_removed = len(self.tables[shadow]) - len(kept) if shadow.startswith("_hist_save_mig_image_records") else 0
+            self.rowcount = len(self.tables[shadow]) - len(kept)
+            self.tables[shadow] = kept
+            return
+        if s.startswith("ALTER TABLE _hist_save_mig_") and "DROP INDEX" in s:
+            self.migrated = True
+            self.unique_prefix = None
+            return
+        if s.startswith("ALTER TABLE _hist_save_mig_") and "MODIFY COLUMN" in s:
+            if "image_url" in s:
+                self.image_url_length = BASE.IMAGE_URL_MAX_LENGTH
+                self.migrated = True
+            else:
+                self.chat_nullable = True
+            return
+        if s.startswith("ALTER TABLE _hist_save_mig_") and "DROP INDEX" in s:
+            return
+        if s.startswith("DELETE d FROM _hist_save_mig_"):
+            shadow = s.split()[3]
+            is_chat = "chat_history" in shadow
+            key_idx = 7 if is_chat else 5
+            seen = {}
+            for row in self.tables[shadow]:
+                key = (row[2], row[key_idx])
+                if key[1] in (None, ""):
+                    continue
+                if key in seen:
+                    seen[key] = min(seen[key], row[0])
+                else:
+                    seen[key] = row[0]
+            kept = [
+                row
+                for row in self.tables[shadow]
+                if (row[2], row[key_idx])[1] in (None, "")
+                or row[0] == seen[(row[2], row[key_idx])]
+            ]
+            self.rowcount = len(self.tables[shadow]) - len(kept)
+            self.tables[shadow] = kept
+            return
+        if s.startswith("ALTER TABLE _hist_save_mig_") and "ADD UNIQUE INDEX" in s:
+            shadow = s.split()[2]
+            is_chat = "chat_history" in shadow
+            key_idx = 7 if is_chat else 5
+            keys = set()
+            for row in self.tables[shadow]:
+                key = (row[2], row[key_idx])
+                if key[1] in (None, ""):
+                    continue
+                if key in keys:
+                    raise RuntimeError(f"duplicate key {key} in {shadow}")
+                keys.add(key)
+            self._unique[shadow] = keys
+            return
+        if s.startswith("SELECT COUNT(*) FROM _hist_save_mig_image_records"):
+            self._pending = [(len(self.tables.get("_hist_save_mig_image_records", [])),)]
+            return
+        if s.startswith("SELECT COUNT(*) FROM "):
+            table = s.split()[3]
+            self._pending = [(len(self.tables.get(table, [])),)]
+            return
+        if s.startswith("RENAME TABLE "):
+            parts = s[len("RENAME TABLE ") :].split(",")
+            src, old = parts[0].split()[0], parts[0].split()[2]
+            shadow, new = parts[1].split()[0], parts[1].split()[2]
+            assert src == new and shadow.startswith("_hist_save_mig_")
+            self.tables[old] = self.tables.pop(src)
+            self.tables[new] = self.tables.pop(shadow)
+            self._unique[new] = self._unique.pop(shadow, set())
+            if new == "image_records":
+                self.unique_prefix = None
+            return
+        if s.startswith("DROP TABLE "):
+            table = s.split()[-1]
+            self.tables.pop(table, None)
+            return
+
+    async def fetchone(self):
+        return self._pending[0] if self._pending else None
+
+    async def fetchall(self):
+        return self._pending or []
+
+
 class _FakeAcquire:
     def __init__(self, cur):
         self.cur = cur
@@ -339,8 +540,9 @@ def test_create_tables_declares_unique_constraints():
 
 
 def test_migrate_schema_unique_index_failure_keeps_original_tables():
-    cur = _FakeCursor(
-        rows=[],
+    cur = _MigrationCursor(
+        chat_rows=[(1, "2026-01-01", "100", "100", "u", "text", "c1", "m1", "", "", None)],
+        image_rows=[(1, "2026-01-01", "100", "100", "n", "https://img/1")],
         fail_on="ALTER TABLE _hist_save_mig_image_records ADD UNIQUE INDEX",
     )
     base = BASE.MySQLManagerBase.__new__(BASE.MySQLManagerBase)
@@ -365,6 +567,83 @@ def test_migrate_schema_unique_index_failure_keeps_original_tables():
     assert not any("DELETE d FROM image_records" in sql for sql in sqls)
     assert not any("UPDATE chat_history SET message_id = NULL" in sql for sql in sqls)
     assert "DROP TABLE IF EXISTS _hist_save_mig_image_records" in sqls
+    assert len(cur.tables["image_records"]) == 1
+    assert cur.tables["image_records"][0][5] == "https://img/1"
+    assert "_hist_save_mig_image_records" not in cur.tables
+
+
+def test_migrate_schema_copies_rows_and_preserves_survivors():
+    """P0 regression: shadow table must be populated; RENAME must not wipe history."""
+    cur = _MigrationCursor(
+        chat_rows=[
+            (1, "2026-01-01", "100", "100", "u", "text", "first", "", "", "", None),
+            (2, "2026-01-02", "100", "100", "u", "text", "second", "", "", "", None),
+            (3, "2026-01-03", "100", "100", "u", "text", "dup", "m1", "", "", None),
+            (4, "2026-01-04", "100", "100", "u", "text", "dup-again", "m1", "", "", None),
+        ],
+        image_rows=[
+            (1, "2026-01-01", "100", "100", "n", "https://img/1"),
+            (2, "2026-01-02", "100", "100", "n", "https://img/1"),
+            (3, "2026-01-03", "100", "100", "n", "https://img/2"),
+        ],
+    )
+    base = BASE.MySQLManagerBase.__new__(BASE.MySQLManagerBase)
+    base.pool = _FakePool(cur)
+    asyncio.run(base._migrate_schema())
+    sqls = [sql for sql, _ in cur.statements]
+    assert "INSERT INTO _hist_save_mig_chat_history SELECT * FROM chat_history" in sqls
+    assert "INSERT INTO _hist_save_mig_image_records SELECT * FROM image_records" in sqls
+    assert "SELECT COUNT(*) FROM chat_history" in sqls
+    assert "SELECT COUNT(*) FROM _hist_save_mig_chat_history" in sqls
+    assert [r[6] for r in cur.tables["chat_history"]] == ["first", "second", "dup"]
+    assert [r[7] for r in cur.tables["chat_history"]] == [None, None, "m1"]
+    assert [r[5] for r in cur.tables["image_records"]] == [
+        "https://img/1",
+        "https://img/2",
+    ]
+
+
+def test_migrate_schema_copy_mismatch_aborts_before_rename():
+    cur = _MigrationCursor(
+        chat_rows=[(1, "2026-01-01", "100", "100", "u", "text", "keep", "m1", "", "", None)],
+        image_rows=[(1, "2026-01-01", "100", "100", "n", "https://img/1")],
+        shadow_copy_loss=True,
+    )
+    base = BASE.MySQLManagerBase.__new__(BASE.MySQLManagerBase)
+    base.pool = _FakePool(cur)
+    try:
+        asyncio.run(base._migrate_schema())
+    except RuntimeError as exc:
+        assert "影子表复制行数不符" in str(exc)
+    else:
+        raise AssertionError("shadow copy mismatch must fail closed")
+    sqls = [sql for sql, _ in cur.statements]
+    assert not any("RENAME TABLE" in sql for sql in sqls)
+    assert len(cur.tables["chat_history"]) == 1
+    assert cur.tables["chat_history"][0][6] == "keep"
+
+
+def test_migrate_schema_migrates_legacy_prefix_index_and_long_urls():
+    long_url = "https://img/" + "x" * BASE.IMAGE_URL_MAX_LENGTH
+    cur = _MigrationCursor(
+        image_rows=[
+            (1, "2026-01-01", "100", "100", "n", "https://img/1"),
+            (2, "2026-01-02", "100", "100", "n", long_url),
+            (3, "2026-01-03", "100", "100", "n", long_url),
+        ],
+        unique_prefix=700,
+    )
+    base = BASE.MySQLManagerBase.__new__(BASE.MySQLManagerBase)
+    base.pool = _FakePool(cur)
+    asyncio.run(base._migrate_schema())
+    sqls = [sql for sql, _ in cur.statements]
+    assert any("WHERE CHAR_LENGTH(image_url) > %s" in sql for sql in sqls)
+    assert any(
+        "ALTER TABLE _hist_save_mig_image_records DROP INDEX uq_group_image_url" in sql
+        for sql in sqls
+    )
+    assert [r[5] for r in cur.tables["image_records"]] == ["https://img/1"]
+    assert cur.unique_prefix is None
 
 
 def test_migrate_schema_normalizes_empty_message_id_to_null():
