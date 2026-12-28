@@ -7,12 +7,43 @@ get_messages_by_ids 逐字迁移；新增 get_existing_message_ids
 
 import asyncio
 from datetime import datetime
+from typing import Any
 
 import aiomysql
 
 from astrbot.api import logger
 
 from .errors import check_insert_warnings, is_duplicate_key_error
+
+# Column character limits from base.py's CREATE TABLE chat_history DDL.
+_VARCHAR_LIMITS: dict[str, int] = {
+    "group_id": 32,
+    "sender_id": 32,
+    "sender_name": 128,
+    "message_type": 16,
+    "message_id": 64,
+    "at_list": 512,
+    "reply_id": 64,
+    "image_url": 1024,
+}
+
+
+def _clip_varchar_fields(payload: dict[str, Any]) -> dict[str, Any]:
+    """Truncate ``VARCHAR`` columns to their DDL limits and log any clipping.
+
+    Strict ``sql_mode`` turns an over-long parameter into a failed INSERT,
+    losing the whole row; truncating bounded metadata keeps the message.
+    """
+    clipped = dict(payload)
+    for column, limit in _VARCHAR_LIMITS.items():
+        value = clipped.get(column)
+        if isinstance(value, str) and len(value) > limit:
+            logger.warning(
+                f"[HistorySave] {column} 超长（{len(value)} 字符），"
+                f"已截断至 {limit} 字符: {value[:80]}..."
+            )
+            clipped[column] = value[:limit]
+    return clipped
 
 
 class ChatHistoryMixin:
@@ -55,9 +86,24 @@ class ChatHistoryMixin:
                     content.encode("utf-8")[:60000].decode("utf-8", "ignore")
                     + "\n…[内容过长已截断]"
                 )
+            params = _clip_varchar_fields(
+                {
+                    "timestamp": timestamp,
+                    "group_id": group_id,
+                    "sender_id": sender_id,
+                    "sender_name": sender_name,
+                    "message_type": message_type,
+                    "content": content,
+                    "message_id": message_id,
+                    "at_list": at_list,
+                    "reply_id": reply_id,
+                }
+            )
             # F11：补录路径透传消息到达时刻；实时路径缺省取当前时间
-            if timestamp is None:
-                timestamp = datetime.now()
+            if params["timestamp"] is None:
+                params["timestamp"] = datetime.now()
+            # 空 message_id 存 NULL（唯一索引允许多个 NULL，不允许多个空串）
+            params["message_id"] = params["message_id"] or None
             async with self.pool.acquire() as conn:
                 async with conn.cursor() as cur:
                     # uq_group_message_id 保证 (group_id, message_id) 幂等；
@@ -70,17 +116,7 @@ class ChatHistoryMixin:
                         """INSERT IGNORE INTO chat_history
                            (timestamp, group_id, sender_id, sender_name, message_type, content, message_id, at_list, reply_id)
                            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)""",
-                        (
-                            timestamp,
-                            group_id,
-                            sender_id,
-                            sender_name,
-                            message_type,
-                            content,
-                            message_id or None,
-                            at_list,
-                            reply_id,
-                        ),
+                        tuple(params.values()),
                     )
                     await check_insert_warnings(cur, "chat_history")
             return True

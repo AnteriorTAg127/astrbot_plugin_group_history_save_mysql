@@ -1477,6 +1477,18 @@ class SanitizeApiTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(response["data"]["updated"], 0)
         self.assertEqual(response["data"]["deleted"], 0)
 
+    async def test_non_object_json_body_returns_400(self):
+        class DummyStorage(STORAGE.StorageMixin):
+            mysql_mgr = None
+
+        STORAGE_REQUEST.payload = [1]
+        try:
+            response = await DummyStorage().api_sanitize_messages()
+        finally:
+            STORAGE_REQUEST.payload = {}
+        self.assertEqual(response["status_code"], 400)
+        self.assertFalse(response["ok"])
+
 
 if __name__ == "__main__":
     unittest.main()

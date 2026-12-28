@@ -14,6 +14,7 @@
   去重）双路径，``flush_pending`` 保留为薄分发兼容老调用，行为逐行对齐
 """
 
+import asyncio
 import time
 from collections import deque
 from datetime import datetime
@@ -49,6 +50,9 @@ class MessageSaver:
         # 初始化窗口 / 补库门控期间的缓冲（FIFO，溢出自动丢弃最旧记录）
         self._pending_records: deque[dict] = deque(maxlen=5000)
         self._last_drop_warn = 0.0  # 缓冲区溢出告警节流时间戳（monotonic 秒）
+        # 初始化完成后实时写失败退回缓冲的定时重试任务（60s）
+        self._pending_retry_task: asyncio.Task | None = None
+        self._pending_retry_running = False
 
     def set_initialized(self):
         """标记 MySQL 初始化完成：此后消息直接落库而非缓冲。"""
@@ -65,6 +69,50 @@ class MessageSaver:
         dropped = len(self._pending_records)
         self._pending_records.clear()
         return dropped
+
+    def start_pending_retry(self, interval: float = 60.0) -> None:
+        """Start periodic retry of buffered records after MySQL initialization.
+
+        Records that fail to write on the live path are re-buffered; without a
+        recurring flush they would stay in memory until plugin restart.
+        """
+        if self._pending_retry_task is not None and not self._pending_retry_task.done():
+            return
+        self._pending_retry_running = True
+        self._pending_retry_task = asyncio.create_task(
+            self._pending_retry_loop(interval)
+        )
+
+    async def stop_pending_retry(self) -> None:
+        """Stop the periodic buffered-record retry task."""
+        self._pending_retry_running = False
+        if self._pending_retry_task is not None:
+            self._pending_retry_task.cancel()
+            try:
+                await self._pending_retry_task
+            except asyncio.CancelledError:
+                pass
+            self._pending_retry_task = None
+
+    async def _pending_retry_loop(self, interval: float) -> None:
+        """Retry buffered records every ``interval`` seconds until stopped."""
+        while self._pending_retry_running:
+            try:
+                await asyncio.sleep(interval)
+                if not self._pending_retry_running or self._db_gave_up:
+                    continue
+                # 补库门控中的群必须等 end_backfill 去重 flush，定时重试
+                # 不得绕过门控无去重直写（否则与 backfill 的 existing_ids
+                # 快照冲突，产生重复行）。仅重试非补库群。
+                for group_id in tuple(
+                    {r["group_id"] for r in self._pending_records}
+                    - self._backfill_groups
+                ):
+                    await self.flush_pending(group_id=group_id)
+            except asyncio.CancelledError:
+                break
+            except Exception as e:
+                logger.error(f"[HistorySave] 缓冲消息定时重试异常: {e}")
 
     @property
     def has_pending(self) -> bool:
@@ -241,8 +289,8 @@ class MessageSaver:
             timestamp: 消息到达时刻；None 时由 insert_chat_message 回退为当前时间。
                 补录路径透传缓冲时记录的到达时刻，保证时间窗统计正确（F11）
             rebuffer_on_fail: 写入失败时是否将失败部分退回 _pending_records 等待
-                下次补录。实时路径为 True；补录路径必须传 False，避免失败记录
-                反复入缓冲形成自引用循环（F5）
+                定时重试（start_pending_retry）。实时路径为 True；补录路径必须传
+                False，避免失败记录反复入缓冲形成自引用循环（F5）
             pre_stored_urls: 已确认存在于 image_records 的图片链接（补库去重
                 路径会先过滤掉这些链接，因此不能只靠本轮插入结果判断摘要可删）
 
@@ -299,14 +347,15 @@ class MessageSaver:
             if not text_ok:
                 all_ok = False
 
-        # 写入失败兜底（F5）：仅实时路径把失败部分退回缓冲等待下次补录，
-        # 不再静默丢失。只退回失败部分（文本失败 → 保留文本；图片失败 →
-        # 仅保留失败链接），补录重放时不会重复写入已成功的部分。
+        # 写入失败兜底（F5）：仅实时路径把失败部分退回缓冲，由定时重试
+        # （start_pending_retry / flush_pending）周期性重放，不再静默丢失。
+        # 只退回失败部分（文本失败 → 保留文本；图片失败 → 仅保留失败链接），
+        # 补录重放时不会重复写入已成功的部分。
         # 补录路径（rebuffer_on_fail=False）失败仅记日志后丢弃，由下方
         # 各 insert 的 ERROR 日志与 _flush_pending_records 的计数体现。
         if not all_ok and rebuffer_on_fail:
-            logger.warning(
-                f"[HistorySave] 消息写入 MySQL 失败，已退回缓冲区等待补录"
+            logger.error(
+                f"[HistorySave] 消息写入 MySQL 失败，已退回缓冲区等待定时重试"
                 f"（群 {group_id}，消息 {message_id or '无ID'}）"
             )
             self._buffer_message(

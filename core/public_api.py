@@ -30,6 +30,7 @@ class PublicAPIError(Exception):
 # 不对外导出，调用方拿不到连接池等内部对象
 _mysql_mgr: "MySQLManager | None" = None
 _config_mgr: "ConfigManager | None" = None
+_SERVICE_CALLER_PREFIX = "service:"
 
 
 def register_mysql_manager(mgr: "MySQLManager | None") -> None:
@@ -77,6 +78,16 @@ def _infer_caller() -> str:
     except Exception:
         pass
     return "unknown"
+
+
+def _log_service_call(method: str, caller: str) -> None:
+    """Emit a distinct audit log line for calls arriving through the service."""
+    if caller.startswith(_SERVICE_CALLER_PREFIX):
+        logger.info(
+            "[HistorySave] plugin service call: service=%s method=%s",
+            caller[len(_SERVICE_CALLER_PREFIX) :],
+            method,
+        )
 
 
 async def _enrich_query_reply(mgr: "MySQLManager", records: list[dict]) -> None:
@@ -149,6 +160,7 @@ async def query_records(
     log_mgr = log_mgr if log_mgr is not None else _config_mgr
 
     caller = (caller or _infer_caller())[:128]
+    _log_service_call("query_records", caller)
     # 参数夹取：page < 1 归 1；page_size 夹取 [1, 200]；空串视同未提供
     if page < 1:
         page = 1
@@ -295,6 +307,7 @@ async def count_messages(
     # 查询日志存储（内置 SQLite config.db）：未注册时写入仅 warning 降级
     log_mgr = log_mgr if log_mgr is not None else _config_mgr
     caller = (caller or _infer_caller())[:128]
+    _log_service_call("count_messages", caller)
 
     # 时间参数格式预检（同 query_records，非法抛 PublicAPIError 不写日志）
     for label, val in (("time_start", time_start), ("time_end", time_end)):

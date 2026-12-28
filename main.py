@@ -55,11 +55,31 @@ class GroupHistoryPlugin(Star):
         self.commands = self.bootstrap.commands
 
         self._init_task: asyncio.Task | None = None
+        self._history_query_service: object | None = None
 
     async def initialize(self):
         """异步初始化：连接数据库、启动定时任务（委托 bootstrap 后台执行）。"""
         await self.bootstrap.initialize()
         self._init_task = self.bootstrap._init_task
+        # Publish the v4.30.4+ cross-plugin service after bootstrap succeeds.
+        # The host invalidates service handles on unload/reload; terminate()
+        # therefore only shuts down bootstrap and leaves valid handles intact.
+        service_registry = getattr(self.context, "service", None)
+        if service_registry is not None:
+            try:
+                from .service_impl import HistoryQueryServiceImpl
+                from .service_protocol import HistoryQueryService
+
+                self._history_query_service = HistoryQueryServiceImpl()
+                service_registry.provide(
+                    (HistoryQueryService, self._history_query_service)
+                )
+            except Exception as e:
+                logger.error(
+                    "[HistorySave] failed to publish history-query service: %s",
+                    e,
+                    exc_info=True,
+                )
 
     @filter.event_message_type(filter.EventMessageType.GROUP_MESSAGE)
     # Run before angel_eye (priority sys.maxsize + 1) so the saved event still

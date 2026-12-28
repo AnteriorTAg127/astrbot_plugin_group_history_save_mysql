@@ -4,11 +4,13 @@
 """
 
 from datetime import datetime, timedelta
+from typing import Any
 
 from astrbot.api import logger
 
 # DDL 超时常量与图片 URL 列长定义于 base.py
 from .base import DDL_TIMEOUT_SECONDS, IMAGE_URL_MAX_LENGTH
+from .chat_history import _clip_varchar_fields
 from .errors import check_insert_warnings, is_duplicate_key_error
 
 
@@ -46,10 +48,18 @@ class ImagesMixin:
             )
             return False
         try:
-            # Message timestamp from the caller; fall back to now only for
-            # legacy callers that omit it.
-            if timestamp is None:
-                timestamp = datetime.now()
+            # v0.6.0 补库路径透传消息到达时刻；实时路径缺省取当前时间
+            params: dict[str, Any] = _clip_varchar_fields(
+                {
+                    "timestamp": timestamp,
+                    "group_id": group_id,
+                    "sender_id": sender_id,
+                    "sender_name": sender_name,
+                    "image_url": image_url,
+                }
+            )
+            if params["timestamp"] is None:
+                params["timestamp"] = datetime.now()
             async with self.pool.acquire() as conn:
                 async with conn.cursor() as cur:
                     # uq_group_image_url (group_id, image_url) 保证按完整 URL 幂等；
@@ -59,7 +69,7 @@ class ImagesMixin:
                         """INSERT IGNORE INTO image_records
                            (timestamp, group_id, sender_id, sender_name, image_url)
                            VALUES (%s, %s, %s, %s, %s)""",
-                        (timestamp, group_id, sender_id, sender_name, image_url),
+                        tuple(params.values()),
                     )
                     await check_insert_warnings(cur, "image_records")
             return True

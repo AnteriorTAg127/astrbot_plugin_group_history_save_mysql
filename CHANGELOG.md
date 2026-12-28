@@ -61,6 +61,15 @@
 
 main.py 职责下沉重构（版本号保持不变 0.8.0，注册性内容零改动）：
 
+### Added
+
+- **AstrBot v4.30.4+ 标准插件间服务 `history-query`**：通过 `ctx.service.provide()`
+  发布查询服务（契约 `service_protocol.py`、实现 `service_impl.py`、存根
+  `contract/history-query/__init__.pyi`）；提供方可在 `typings/history_query/__init__.pyi`
+  放置消费方类型存根，按需调用 `ctx.service.require()` / `attach()`。
+  旧版宿主（< 4.30.4）自动跳过服务发布，继续支持 `core.public_api` 模块导入方式
+  - 幂等写入依赖 `astrbot_plugin_group_history_save_mysql` PR #5 先合入；合并顺序建议先 #5 后 #6 rebase
+
 ### Changed
 
 - **实例装配 / 生命周期迁至 `core/bootstrap.py`**：服务构建（MySQL 管理器、配置管理器、
