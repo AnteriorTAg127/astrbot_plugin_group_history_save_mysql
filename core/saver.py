@@ -101,8 +101,14 @@ class MessageSaver:
                 await asyncio.sleep(interval)
                 if not self._pending_retry_running or self._db_gave_up:
                     continue
-                if self._pending_records:
-                    await self.flush_pending()
+                # 补库门控中的群必须等 end_backfill 去重 flush，定时重试
+                # 不得绕过门控无去重直写（否则与 backfill 的 existing_ids
+                # 快照冲突，产生重复行）。仅重试非补库群。
+                for group_id in tuple(
+                    {r["group_id"] for r in self._pending_records}
+                    - self._backfill_groups
+                ):
+                    await self.flush_pending(group_id=group_id)
             except asyncio.CancelledError:
                 break
             except Exception as e:

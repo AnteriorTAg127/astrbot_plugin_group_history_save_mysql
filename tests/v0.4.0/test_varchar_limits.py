@@ -6,8 +6,21 @@ import unittest
 from pathlib import Path
 
 PLUGIN_ROOT = Path(__file__).resolve().parents[2]
-if str(PLUGIN_ROOT) not in sys.path:
-    sys.path.insert(0, str(PLUGIN_ROOT))
+PACKAGE = f"data.plugins.{PLUGIN_ROOT.name}"
+# Layout-independent import: use the canonical data.plugins.<dir> namespace
+# package rooted at PLUGIN_ROOT.parent, regardless of cwd or checkout dir name.
+import data.plugins  # noqa: E402
+
+data.plugins.__path__._path.insert(0, str(PLUGIN_ROOT.parent))
+if str(PLUGIN_ROOT.parent) not in sys.path:
+    sys.path.insert(0, str(PLUGIN_ROOT.parent))
+
+from importlib import import_module  # noqa: E402
+
+_db_module = import_module(f"{PACKAGE}.core.db_mysql")
+assert _db_module.__file__ and Path(_db_module.__file__).resolve().is_relative_to(
+    PLUGIN_ROOT
+)
 
 
 class _FakeCursor:
@@ -50,9 +63,7 @@ class _FakeManager:
     """Min MySQLManager with only the mixin's pool/_execute dependency."""
 
     def __init__(self, pool: _FakePool) -> None:
-        import astrbot_plugin_group_history_save_mysql.core.db_mysql as DB
-
-        MySQLManager = DB.MySQLManager
+        MySQLManager = _db_module.MySQLManager
         self.pool = pool
         self._execute = MySQLManager._execute.__get__(self, MySQLManager)
         self.insert_chat_message = MySQLManager.insert_chat_message.__get__(
