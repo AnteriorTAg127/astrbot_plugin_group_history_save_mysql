@@ -336,6 +336,11 @@ class _FakeConfigMgr:
             return self._all_mode
         return self._extra.get(key, default)
 
+    async def is_group_enabled(self, group_id):
+        if self._all_mode == "true":
+            return True
+        return int(group_id) in self._groups
+
     async def get_groups(self):
         return [dict(g) for g in self._groups]
 
@@ -1278,7 +1283,9 @@ class TestSaverGate(unittest.TestCase):
 
         ctx = _FakeContext([_FakeInst(types.SimpleNamespace(api=_BlockingClient()))])
         saver = _RecordingSaver()
-        bf = ReloadBackfill(ctx, _FakeMySQLMgr(), _FakeConfigMgr(), saver=saver)
+        bf = ReloadBackfill(
+            ctx, _FakeMySQLMgr(), _FakeConfigMgr(all_mode="true"), saver=saver
+        )
         event = types.SimpleNamespace(
             get_group_id=lambda: "111",
             message_obj=types.SimpleNamespace(raw_message={"message_seq": 100}),
@@ -1441,6 +1448,10 @@ class TestBackfillTrigger(unittest.TestCase):
             message_obj=types.SimpleNamespace(raw_message={"message_seq": seq}),
         )
 
+    def _config(self):
+        # H1: auto-backfill now honors the group whitelist / all_mode.
+        return _FakeConfigMgr(all_mode="true")
+
     @async_test
     async def test_c01_trigger_once_per_group_with_start_seq(self):
         # 同群两条消息只触发一次补库；round 1 不传 message_seq（最新视图），为空时
@@ -1448,7 +1459,7 @@ class TestBackfillTrigger(unittest.TestCase):
         client = _FakeClientAPI({})
         ctx = _FakeContext([_FakeInst(types.SimpleNamespace(api=client))])
         saver = _RecordingSaver()
-        bf = ReloadBackfill(ctx, _FakeMySQLMgr(), _FakeConfigMgr(), saver=saver)
+        bf = ReloadBackfill(ctx, _FakeMySQLMgr(), self._config(), saver=saver)
         await bf.maybe_trigger(self._event(seq=3000))
         await bf.maybe_trigger(self._event(seq=3000))  # 第二次不触发
         self.assertEqual(saver.begun, ["111"])
@@ -1473,12 +1484,12 @@ class TestBackfillTrigger(unittest.TestCase):
         self.assertEqual(bf._backfilled_groups, set())
 
     @async_test
-    async def test_c02_no_message_seq_skips_and_marks(self):
-        # 无 message_seq 无法定位起点：跳过并标记（避免每次消息都尝试）
+    async def test_c02_no_message_seq_skips_without_marking(self):
+        # 无有效 message_seq：跳过且不永久标记，等待后续有效消息触发
         _STUB_LOGGER.clear()
         saver = _RecordingSaver()
         bf = ReloadBackfill(
-            _FakeContext(), _FakeMySQLMgr(), _FakeConfigMgr(), saver=saver
+            _FakeContext(), _FakeMySQLMgr(), self._config(), saver=saver
         )
         event = types.SimpleNamespace(
             get_group_id=lambda: "111",
@@ -1486,9 +1497,9 @@ class TestBackfillTrigger(unittest.TestCase):
         )
         await bf.maybe_trigger(event)
         self.assertEqual(saver.begun, [])
-        self.assertIn("111", bf._backfilled_groups)
+        self.assertNotIn("111", bf._backfilled_groups)
         self.assertTrue(
-            any("无 message_seq" in m for m in _STUB_LOGGER.records["warning"])
+            any("无有效 message_seq" in m for m in _STUB_LOGGER.records["warning"])
         )
 
     @async_test

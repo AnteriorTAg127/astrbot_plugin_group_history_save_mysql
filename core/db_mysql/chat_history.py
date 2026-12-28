@@ -12,6 +12,8 @@ import aiomysql
 
 from astrbot.api import logger
 
+from .errors import check_insert_warnings, is_duplicate_key_error
+
 
 class ChatHistoryMixin:
     """聊天记录读写 Mixin：插入、条件查询、按 ID 批量查询、群内已存在 ID 查重。"""
@@ -43,7 +45,7 @@ class ChatHistoryMixin:
                 补录路径传入消息原始到达时刻（F11，契约 K1）
 
         Returns:
-            bool: 是否插入成功
+            bool: 是否插入成功（命中唯一约束的重复消息按幂等成功处理）
         """
         try:
             # TEXT 列上限 65535 字节：超长内容截断并留标记，
@@ -58,9 +60,14 @@ class ChatHistoryMixin:
                 timestamp = datetime.now()
             async with self.pool.acquire() as conn:
                 async with conn.cursor() as cur:
+                    # uq_group_message_id 保证 (group_id, message_id) 幂等；
+                    # 空 message_id 存 NULL（MySQL 唯一索引允许多个 NULL，
+                    # 不允许多个空串），保证同群多条无 ID 消息都能落库。
+                    # SHOW WARNINGS 区分「重复键忽略」与严格模式截断/超长，
+                    # 后者不再是静默成功。
                     await self._execute(
                         cur,
-                        """INSERT INTO chat_history
+                        """INSERT IGNORE INTO chat_history
                            (timestamp, group_id, sender_id, sender_name, message_type, content, message_id, at_list, reply_id)
                            VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)""",
                         (
@@ -70,13 +77,16 @@ class ChatHistoryMixin:
                             sender_name,
                             message_type,
                             content,
-                            message_id,
+                            message_id or None,
                             at_list,
                             reply_id,
                         ),
                     )
+                    await check_insert_warnings(cur, "chat_history")
             return True
         except Exception as e:
+            if is_duplicate_key_error(e):
+                return True
             logger.error(f"[HistorySave] 插入聊天记录失败: {e}")
             return False
 
@@ -218,7 +228,8 @@ class ChatHistoryMixin:
 
         仅返回命中 chat_history.message_id 非空的 id；message_ids 为空返回空集；
         IN 列表分块（每块 ≤500）避免超长 SQL；全部参数化绑定；
-        异常记 error 日志后返回空集（让上层按"全不存在"处理，不阻断补库）。
+        异常记 error 日志后向上抛出（fail-closed：让上层跳过写入，
+        而非把查询失败误判为「全不存在」造成重复入库）。
         """
         ids = [mid for mid in (message_ids or []) if mid]
         if not ids:
@@ -245,7 +256,7 @@ class ChatHistoryMixin:
             return existing
         except Exception as e:
             self._log_op_error("get_existing_message_ids", "查询群内已存在消息ID", e)
-            return set()
+            raise
 
     async def get_all_group_ids(self) -> list[str]:
         """全量群清单（v0.6.0）：chat_history 中实际有数据的群（group_id 去重）。

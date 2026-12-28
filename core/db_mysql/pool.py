@@ -196,7 +196,7 @@ class DynamicPool:
                         self._not_empty.wait_for(lambda: self._pending <= 0),
                         timeout=RESET_PENDING_WAIT_SECONDS,
                     )
-                except asyncio.TimeoutError:
+                except TimeoutError:
                     logger.warning(
                         f"[DynamicPool] 等待在途操作归零超过 "
                         f"{RESET_PENDING_WAIT_SECONDS}s（_pending={self._pending}），"
@@ -223,7 +223,7 @@ class DynamicPool:
                     self._record_destroyed(conn)
                 else:
                     self._free.append((conn, time.monotonic(), time.monotonic()))
-        except asyncio.TimeoutError:
+        except TimeoutError:
             logger.warning("[DynamicPool] 预创建连接超时 (2s)，数据库当前可能不可用")
         except Exception as e:
             logger.warning(f"[DynamicPool] 预创建连接失败: {e}")
@@ -293,7 +293,7 @@ class DynamicPool:
         poisoned = False
         try:
             yield conn
-        except (asyncio.CancelledError, asyncio.TimeoutError):
+        except (TimeoutError, asyncio.CancelledError):
             # 仅取消与超时毒化连接；其余异常（含 pymysql 各类 SQL 错误）
             # 走正常归还路径
             poisoned = True
@@ -437,7 +437,7 @@ class DynamicPool:
                         await asyncio.wait_for(
                             self._not_empty.wait(), timeout=remaining
                         )
-                    except asyncio.TimeoutError:
+                    except TimeoutError:
                         # 不立即抛错：回到循环顶部复检 _free 与 deadline，
                         # 避免与超时撞期的 notify() 被吞掉
                         pass

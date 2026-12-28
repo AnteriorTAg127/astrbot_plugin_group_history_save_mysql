@@ -1145,14 +1145,15 @@ class TestExistingMessageIdsChunking(unittest.TestCase):
         self.assertEqual(cur.executed, [])
 
     @async_test
-    async def test_b07_exception_degrades_empty(self):
+    async def test_b07_exception_fails_closed(self):
         class _BoomPool:
             def acquire(self):
                 raise RuntimeError("conn lost")
 
         mgr = MySQLManager(host="h", port=3306, user="u", password="p", database="d")
         mgr.pool = _BoomPool()
-        self.assertEqual(await mgr.get_existing_message_ids("9001", ["m1"]), set())
+        with self.assertRaises(RuntimeError):
+            await mgr.get_existing_message_ids("9001", ["m1"])
 
 
 if __name__ == "__main__":

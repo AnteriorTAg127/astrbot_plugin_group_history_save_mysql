@@ -192,6 +192,10 @@ class ProfileService:
             output_mode = await self._output_mode()
             chain = await self._formatter.render(result, output_mode)
             await event.send(chain)
+            # should_call_llm(True) 阻止默认 LLM 链路，而不终止事件传播
+            # （stop_event 会让 StarRequestSubStage.process 跳过后续插件 handler）。
+            if hasattr(event, "should_call_llm"):
+                event.should_call_llm(True)
         except Exception:
             # 最外层兜底：任何异常不得冒泡到 main.py handler 之外
             logger.error("[Profile] 人物分析指令处理异常", exc_info=True)
@@ -612,10 +616,14 @@ class ProfileService:
         """发送提示性消息：plain_result + await send（绝不 yield）。
 
         ``MessageEventResult`` 是 ``MessageChain`` 子类，可直接传给 ``event.send``。
+        发送后通过 ``should_call_llm(True)`` 阻止默认 LLM 链路而不中断
+        同事件后续插件 handler。
         发送失败仅 warning，避免错误分支二次崩溃。
         """
         try:
             await event.send(event.plain_result(text))
+            if hasattr(event, "should_call_llm"):
+                event.should_call_llm(True)
         except Exception:
             logger.warning("[Profile] 发送提示消息失败: %s", text, exc_info=True)
 

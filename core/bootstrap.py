@@ -90,7 +90,9 @@ class PluginBootstrap:
         )
         # 数据分析服务（须在 WebAPI 之前构造，以便注入服务实例；
         # 构造仅组装上游模块引用无 I/O，调度器在 MySQL 初始化成功后才 start）
-        self.stats_service = StatsService(context, self.mysql_mgr, self.config_mgr, plugin)
+        self.stats_service = StatsService(
+            context, self.mysql_mgr, self.config_mgr, plugin
+        )
 
         # Web API（v0.8.2 R4 依赖收敛：域依赖按 Facade 打包注入）
         self.web_api = WebAPI(
@@ -201,7 +203,7 @@ class PluginBootstrap:
                         f"[HistorySave] MySQL 连接失败（第 {attempt} 次尝试），"
                         f"{retry_interval}s 后重试..."
                     )
-            except asyncio.TimeoutError:
+            except TimeoutError:
                 logger.warning(
                     f"[HistorySave] MySQL 初始化超时（第 {attempt} 次尝试），"
                     f"{retry_interval}s 后重试..."

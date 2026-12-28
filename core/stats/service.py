@@ -72,7 +72,7 @@ if TYPE_CHECKING:
     from ..db_mysql import MySQLManager
     from .snapshot import ImageSnapshotManager
 
-__all__ = ["StatsBuildError", "StatsService"]
+__all__ = ["StatsBuildError", "StatsPushError", "StatsService"]
 
 # ---------------------------------------------------------------------------
 # 常量
@@ -107,6 +107,10 @@ class StatsBuildError(Exception):
     统一包装为本异常上抛；Web/指令/推送三端捕获后直接回 :attr:`message`
     文案或记日志跳过，无需关心底层细节。
     """
+
+
+class StatsPushError(Exception):
+    """定时推送整批失败（调度器据此走退避补发，不盖当日去重戳）。"""
 
 
 class StatsService:
@@ -647,12 +651,17 @@ class StatsService:
           build_stats 失败记日志跳过；渲染失败降级纯文本摘要（总消息数 +
           Top3 发言人一行文本），文本发送再失败则跳过；成功经
           ``context.send_message(umo, chain)`` 发送图片链；
-        - 群间 ``asyncio.sleep(1)`` 防限频；单群任何异常仅记日志不阻断整批；
-        - 本方法绝不向上抛异常（调度器侧另有退避兜底）。
+        - 群间 ``asyncio.sleep(1)`` 防限频；单群任何异常仅记日志不阻断整批，
+          但批次结束时若全部目标群均失败则上抛 ``StatsPushError``，使调度器
+          退避补发而不盖当日去重戳；
+        - 本方法对未预期异常记日志后继续向上抛，由调度器退避补发。
 
         Args:
             kind: "daily" 或 "weekly"；未知值记 warning 忽略。
             now: 当前时刻（缺省 ``datetime.now()``），独立成参便于测试注入。
+
+        Raises:
+            StatsPushError: 本轮有目标群但全部推送失败。
         """
         try:
             await self._push_report(kind, now)
@@ -660,6 +669,7 @@ class StatsService:
             logger.error(
                 f"[Stats] 推送任务（{kind}）未预期异常，本轮终止", exc_info=True
             )
+            raise
 
     async def _push_report(self, kind: str, now: datetime | None) -> None:
         """push_report 内部实现（外层统一兜底）。"""
@@ -674,7 +684,7 @@ class StatsService:
             groups = await self.resolve_push_groups()
         except Exception as e:
             logger.error(f"[Stats] 读取群推送开关失败，本轮终止: {e}")
-            return
+            raise StatsPushError(f"读取群推送开关失败: {e}") from e
         targets = [g for g in (groups or []) if g and g.get("enabled")]
         if not targets:
             logger.info(f"[Stats] 推送（{kind}）：无已开启推送的群，跳过")
@@ -687,19 +697,28 @@ class StatsService:
 
         total_cnt = len(targets)
         ok_cnt = 0
+        failed_gids: list[str] = []
         for idx, entry in enumerate(targets):
             gid = str(entry.get("group_id", "") or "").strip()
             if gid:
                 try:
                     if await self._push_one_group(kind, gid, time_range, top_n):
                         ok_cnt += 1
-                except Exception:
+                    else:
+                        failed_gids.append(gid)
+                except Exception as e:
+                    failed_gids.append(gid)
                     logger.error(
-                        f"[Stats] 推送（{kind}）群 {gid} 异常，跳过该群", exc_info=True
+                        f"[Stats] 推送（{kind}）群 {gid} 异常，跳过该群: {e}",
+                        exc_info=True,
                     )
             if idx < total_cnt - 1:
                 await asyncio.sleep(_PUSH_INTERVAL_SECONDS)
         logger.info(f"[Stats] 推送（{kind}）完成：{ok_cnt}/{total_cnt} 个群成功")
+        if ok_cnt == 0 and failed_gids:
+            raise StatsPushError(
+                f"推送（{kind}）{total_cnt} 个目标群全部失败: {', '.join(failed_gids)}"
+            )
 
     async def _push_one_group(
         self, kind: str, gid: str, time_range: StatsTimeRange, top_n: int

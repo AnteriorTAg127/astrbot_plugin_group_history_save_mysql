@@ -7,8 +7,9 @@ from datetime import datetime, timedelta
 
 from astrbot.api import logger
 
-# DDL 超时常量（DDL_TIMEOUT_SECONDS）定义于 base.py
-from .base import DDL_TIMEOUT_SECONDS
+# DDL 超时常量与图片 URL 列长定义于 base.py
+from .base import DDL_TIMEOUT_SECONDS, IMAGE_URL_MAX_LENGTH
+from .errors import check_insert_warnings, is_duplicate_key_error
 
 
 class ImagesMixin:
@@ -29,35 +30,42 @@ class ImagesMixin:
             sender_id: 发送者 QQ 号（字符串形式）
             image_url: 图片 URL
             sender_name: 发送者昵称（可选，默认空字符串）
-            timestamp: 消息时间戳；None 取当前时间（实时消息现行为）。
-                v0.6.0 补库路径透传消息真实时间，保证图片时间窗统计正确
+            timestamp: 消息时间戳；None 取当前时间（兼容旧调用方）。
+                实时与补库路径均透传消息到达/发送时刻，保证图片时间窗统计正确
 
         Returns:
-            bool: 是否插入成功
+            bool: 是否插入成功（命中唯一约束的重复图片按幂等成功处理）
         """
-        # image_url 列为 VARCHAR(1024)：超长链接跳过入库并告警，
+        # image_url 列为 VARCHAR(700)（与 group_id 组成 2928B 完整唯一键，
+        # 不超出 InnoDB 3072B 键长上限）：超长链接跳过入库并告警，
         # 避免严格模式下整条插入失败（且不影响同消息的文本记录）
-        if len(image_url) > 1024:
+        if len(image_url) > IMAGE_URL_MAX_LENGTH:
             logger.warning(
                 f"[HistorySave] 图片链接超长（{len(image_url)} 字符），已跳过入库: "
                 f"{image_url[:80]}..."
             )
             return False
         try:
-            # v0.6.0 补库路径透传消息到达时刻；实时路径缺省取当前时间
+            # Message timestamp from the caller; fall back to now only for
+            # legacy callers that omit it.
             if timestamp is None:
                 timestamp = datetime.now()
             async with self.pool.acquire() as conn:
                 async with conn.cursor() as cur:
+                    # uq_group_image_url (group_id, image_url) 保证按完整 URL 幂等；
+                    # SHOW WARNINGS 区分重复键忽略与严格模式截断/超长错误
                     await self._execute(
                         cur,
-                        """INSERT INTO image_records
+                        """INSERT IGNORE INTO image_records
                            (timestamp, group_id, sender_id, sender_name, image_url)
                            VALUES (%s, %s, %s, %s, %s)""",
                         (timestamp, group_id, sender_id, sender_name, image_url),
                     )
+                    await check_insert_warnings(cur, "image_records")
             return True
         except Exception as e:
+            if is_duplicate_key_error(e):
+                return True
             logger.error(f"[HistorySave] 插入图片记录失败: {e}")
             return False
 
@@ -65,7 +73,8 @@ class ImagesMixin:
         """按群批量查询已存在的图片 URL 集合（v0.6.0 重载补库图片去重用）。
 
         过滤空串；IN 列表分块（每块 ≤500）避免超长 SQL；全部参数化绑定；
-        异常 ``_log_op_error`` 后返回空集（让上层按"全不存在"处理，不阻断补库）。
+        异常 ``_log_op_error`` 后向上抛出（fail-closed：让上层跳过写入，
+        而非把查询失败误判为「全不存在」造成重复入库）。
         """
         items = [url for url in (urls or []) if url]
         if not items:
@@ -92,7 +101,7 @@ class ImagesMixin:
             return existing
         except Exception as e:
             self._log_op_error("get_existing_image_urls", "查询群内已存在图片链接", e)
-            return set()
+            raise
 
     async def clean_old_images(self, retention_days: int) -> int:
         """清理指定天数之前的图片记录。

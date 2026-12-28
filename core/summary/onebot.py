@@ -159,7 +159,7 @@ async def fetch_group_history(
                 client.api.call_action("get_group_msg_history", **params),
                 timeout=DEFAULT_TIMEOUT,
             )
-        except asyncio.TimeoutError:
+        except TimeoutError:
             logger.warning(
                 "[HistorySummary] OneBot 历史拉取超时（第 %d 轮，>%ds）："
                 "group_id=%s, message_seq=%s, count=%s",

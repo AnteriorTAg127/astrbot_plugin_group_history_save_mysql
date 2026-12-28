@@ -1,7 +1,7 @@
 """数据分析子包（v0.5.0）。
 
 对外导出 MySQL 聚合仓储 :class:`StatsRepository`（模块 B，stats/repository.py）与
-编排服务 :class:`StatsService` / :class:`StatsBuildError`（模块 G，stats/service.py）——
+编排服务 :class:`StatsService` / :class:`StatsBuildError` / :class:`StatsPushError`（模块 G，stats/service.py）——
 main.py 经其完成指令接线与生命周期管理，WebAPI 经其完成 ``/stats/data`` 组装。
 
 导出采用 PEP 562 惰性 ``__getattr__``（沿用 profile/ 子包范式）：
@@ -30,6 +30,7 @@ _LAZY_EXPORTS = {
     "StatsRepository": ".repository",
     "StatsService": ".service",
     "StatsBuildError": ".service",
+    "StatsPushError": ".service",
     "SnapshotManager": ".snapshot",
     "ImageSnapshotManager": ".snapshot",
 }
@@ -52,5 +53,5 @@ def __getattr__(name: str):
 
 if TYPE_CHECKING:  # 供静态分析/IDE 识别导出名（运行时不执行）
     from .repository import StatsRepository  # noqa: F401
-    from .service import StatsBuildError, StatsService  # noqa: F401
+    from .service import StatsBuildError, StatsPushError, StatsService  # noqa: F401
     from .snapshot import ImageSnapshotManager, SnapshotManager  # noqa: F401
